@@ -163,7 +163,14 @@ function WebApi:_requestJSONSync(method, url, auth, payload, quick, extra_header
     end
 
     local response = table.concat(response_body)
-    if not code then
+    -- LuaSocket devuelve (nil, "mensaje") cuando no llega a hablar con nadie
+    -- (DNS que todavia no resuelve, ruta sin levantar) y `socket.skip(1)` deja
+    -- ese mensaje en `code`. Recien despertado, el Wi-Fi dice "conectado"
+    -- segundos antes de que eso ande: contarlo como "HTTP 0" no reintentable
+    -- dejaba el aviso del otro lector sin consultar hasta tocar el menu.
+    local numeric = tonumber(code)
+    if not numeric then
+        logger.warn("Borges: HTTP request failed:", method, url, tostring(code))
         return nil, apiError(
             "connection_failed",
             _("Connection failed. Check WiFi and server URL."),
@@ -171,8 +178,8 @@ function WebApi:_requestJSONSync(method, url, auth, payload, quick, extra_header
             true
         )
     end
-    code = tonumber(code)
-    if not code or code < 200 or code >= 300 then
+    code = numeric
+    if code < 200 or code >= 300 then
         logger.warn("Borges: HTTP error:", method, url, tostring(code), tostring(status))
         return nil, responseError(code or 0, response_headers, status, response)
     end

@@ -153,6 +153,8 @@ local BRIDGE_CHUNK_ENTRIES = 100
 -- una espera decorativa: le da lugar al aviso de posición para llegar a la
 -- pantalla antes de que la cola vieja empiece a viajar.
 local RECONNECT_DRAIN_DELAY = 5
+-- Segundos entre reintentos de la consulta que no llegó al servidor (~20 s en total).
+local CONNECTED_SYNC_RETRY_DELAYS = { 0.5, 1, 1.5, 2, 3, 5, 7 }
 -- C23 · Segundos entre el momento oportuno (arranque, reconexión) y la
 -- pregunta por una versión nueva. Buscar versiones nunca compite con
 -- sincronizar ni con la pregunta de posición: llega después, o no llega.
@@ -2047,6 +2049,35 @@ function HighlightsDeToto:_pullRemoteNow(skip_focus, reading_baseline)
     return { pages = 1 }
 end
 
+--- Reintentar enseguida una consulta que no llegó al servidor.
+--
+-- Al despertar o abrir un libro, el Wi-Fi avisa "conectado" un par de
+-- segundos antes de que el DNS y la ruta respondan. La primera consulta
+-- fallaba ahí y nadie volvía a preguntar: el aviso "seguiste en otro
+-- lector" no salía hasta tocar el menú. Ahora se reintenta rápido, sólo
+-- mientras siga abierto el mismo libro y el lector no se haya dormido.
+-- @return boolean true si quedó agendado un reintento
+function HighlightsDeToto:_retryConnectedSync(reason, options, err)
+    if reason == "history_continuation" then return false end
+    if type(err) ~= "table" or err.retryable ~= true then return false end
+    local attempt = (options.retry_attempt or 0) + 1
+    local delay = CONNECTED_SYNC_RETRY_DELAYS[attempt]
+    if not delay then return false end
+    local book, token, epoch = self.book_hash, self.device_token, self._background_epoch
+    logger.info("Borges: remote read retry", attempt, "in", delay, "s -", reason)
+    UIManager:scheduleIn(delay, function()
+        if self.book_hash ~= book or self.device_token ~= token
+            or self._background_epoch ~= epoch or self._background_suspended
+            or self._reading_wifi_cancelled then return end
+        self:_runConnectedSync(reason, {
+            force = true,
+            reading_baseline = options.reading_baseline,
+            retry_attempt = attempt,
+        })
+    end)
+    return true
+end
+
 --- Correr el flujo completo de una conexión.
 -- @param reason string de dónde vino (sólo para el log)
 -- @param options table {force=bool} — `force` lo usa la acción manual
@@ -2103,6 +2134,10 @@ function HighlightsDeToto:_runConnectedSync(reason, options)
                 -- servidor que esta posición vieja es la última escritura.
                 logger.warn("Borges: drain held back, remote read failed:",
                     tostring(pull_err))
+                if self:_retryConnectedSync(reason, options, pull_err) then
+                    self._connect_sync_running = false
+                    return false, pull_err
+                end
             else
                 -- Las paginas leidas desde la ultima vez se encolan aca y
                 -- viajan en el mismo envio que el resto. Antes tenian su propio
