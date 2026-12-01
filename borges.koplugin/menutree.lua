@@ -253,6 +253,15 @@ function MenuTree.build(plugin, deps)
                 separator = true,
             },
             {
+                -- Tiradores de subrayado · apagado por defecto.
+                text = _("Adjust highlights by dragging their ends"),
+                help_text = _("When on, a highlight you are making or editing shows a handle at its start and another at its end. Drag a handle to move that end word by word, also to another line. To keep going on the next page, drag it into the bottom right corner; the top left corner goes back. The highlight menu moves out of the way so it does not cover the text. KOReader's own adjust buttons stay as they are. Handles only react while you touch them: nothing runs in the background."),
+                keep_menu_open = true,
+                checked_func = checked("avanzado.handles", function() return plugin:isHighlightHandlesEnabled() end),
+                callback = action("avanzado.handles", function() plugin:toggleHighlightHandles() end),
+                separator = true,
+            },
+            {
                 -- F1 · prendido por defecto.
                 text = _("Measure reading in words"),
                 help_text = _("Borges notes which part of the text each screen showed and for how long, to work out your real reading speed and time left. It saves counts and positions, never the text. Nothing is sent until the next sync."),

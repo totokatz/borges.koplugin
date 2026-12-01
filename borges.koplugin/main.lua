@@ -58,6 +58,7 @@ local ReadingLog = require("readinglog")
 local NavCause = require("navcause")
 local Attention = require("attention")
 local DeviceState = require("devicestate")
+local HighlightHandles = require("highlighthandles")
 local ChapterTime = require("chaptertime")
 local ui_time_ok, UITime = pcall(require, "ui/time")
 if not ui_time_ok or type(UITime) ~= "table" then UITime = nil end
@@ -1374,6 +1375,7 @@ end
 -- que quedo pendiente lo toma la instancia nueva, con la misma cola.
 function HighlightsDeToto:onCloseWidget()
     self._closed = true
+    if self._uninstallHighlightHandles then pcall(self._uninstallHighlightHandles, self) end
     -- F2 · una instancia cerrada no anota tramos ni causas.
     if self._nav then self._nav:close() end
     self._nav, self._attention = nil, nil
@@ -2984,6 +2986,10 @@ end
 
 --- Called when a book is opened and ready to read.
 function HighlightsDeToto:onReaderReady()
+    -- Tiradores de subrayado: una opción de lectura, no de cuenta. Anda sin
+    -- Borges configurado, por eso va antes del corte de abajo. Protegido: un
+    -- fallo acá no puede frenar la apertura del libro.
+    if self._installHighlightHandles then pcall(self._installHighlightHandles, self) end
     if not self:isWebConfigured() then return end
 
     UIManager:nextTick(function()
@@ -3077,6 +3083,7 @@ end
 -- Persist before the reader is destroyed; the existing background drain sends
 -- it afterwards. Opening another book must not wait on three HTTP exchanges.
 function HighlightsDeToto:onCloseDocument()
+    if self._uninstallHighlightHandles then pcall(self._uninstallHighlightHandles, self) end
     self:_cancelBackgroundSync()
     UIManager:unschedule(self.periodic_push_task)
     UIManager:unschedule(self.highlight_push_task)
@@ -5840,6 +5847,8 @@ function HighlightsDeToto:loadSettings()
         self.library_download_dir = DEFAULT_LIBRARY_DIR
     end
     self.auto_check_plugin_updates = settings.auto_check_plugin_updates ~= false
+    -- Tiradores de subrayado: apagado por defecto.
+    self.highlight_handles = settings.highlight_handles == true
     -- C23 · Cuatro cosas distintas que antes eran una sola fecha. El último
     -- éxito decide cuándo toca volver a preguntar; el último intento y los
     -- fallos seguidos espacian los reintentos. Antes un fallo corría la fecha
@@ -5964,6 +5973,7 @@ function HighlightsDeToto:_currentSettings()
         last_stats_error = self.last_stats_error,
         library_download_dir = self.library_download_dir,
         auto_check_plugin_updates = self.auto_check_plugin_updates,
+        highlight_handles = self.highlight_handles == true or nil,
         last_plugin_update_check = self.last_plugin_update_check,
         plugin_update_attempt_at = self.plugin_update_attempt_at,
         plugin_update_failures = self.plugin_update_failures,
@@ -7196,6 +7206,59 @@ function HighlightsDeToto:getRollbackLabel()
         return T(_("Go back to version %1"), version)
     end
     return _("Go back to the previous version")
+end
+
+-- ============================================================
+-- Tiradores de subrayado (highlighthandles.lua). Apagado por defecto: sin la
+-- opción no se instala nada en ReaderHighlight.
+-- ============================================================
+
+function HighlightsDeToto:isHighlightHandlesEnabled()
+    return self.highlight_handles == true
+end
+
+function HighlightsDeToto:_installHighlightHandles()
+    if not self:isHighlightHandlesEnabled() then return end
+    if self._highlight_handles and self._highlight_handles.installed then return end
+    if not (self.ui and self.ui.highlight and self.ui.document) then return end
+    local ok, installed, reason = pcall(function()
+        local handles = HighlightHandles:new{ ui = self.ui }
+        local done, why = handles:install()
+        if done then self._highlight_handles = handles end
+        return done, why
+    end)
+    if not ok then
+        logger.warn("Borges: highlight handles failed to install:", tostring(installed))
+        return false, "error"
+    end
+    if not installed then
+        logger.info("Borges: highlight handles not available here:", tostring(reason))
+    end
+    return installed, reason
+end
+
+function HighlightsDeToto:_uninstallHighlightHandles()
+    local handles = self._highlight_handles
+    self._highlight_handles = nil
+    if handles then pcall(handles.uninstall, handles) end
+end
+
+function HighlightsDeToto:toggleHighlightHandles()
+    self.highlight_handles = not self:isHighlightHandlesEnabled()
+    if self.highlight_handles then
+        local reading = self.ui and self.ui.highlight and self.ui.document
+        if reading then
+            local installed = self:_installHighlightHandles()
+            if not installed then
+                UIManager:show(InfoMessage:new{
+                    text = _("This version of KOReader cannot show highlight handles. The option stays saved and will work after updating KOReader."),
+                })
+            end
+        end
+    else
+        self:_uninstallHighlightHandles()
+    end
+    self:saveSyncState()
 end
 
 function HighlightsDeToto:isAutoUpdateCheckEnabled()

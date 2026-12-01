@@ -435,4 +435,7 @@ return {
     ["%1 of %2"] = "%1 de %2",
     ["⤻ KOReader's estimate"] = "⤻ lo que estimó KOReader",
     ["when you started"] = "al empezar",
+    ["Adjust highlights by dragging their ends"] = "Ajustar subrayados arrastrando sus puntas",
+    ["When on, a highlight you are making or editing shows a handle at its start and another at its end. Drag a handle to move that end word by word, also to another line. To keep going on the next page, drag it into the bottom right corner; the top left corner goes back. The highlight menu moves out of the way so it does not cover the text. KOReader's own adjust buttons stay as they are. Handles only react while you touch them: nothing runs in the background."] = "Con esto prendido, un subrayado que estás haciendo o editando muestra un tirador al principio y otro al final. Arrastrá un tirador para mover esa punta de palabra en palabra, también a otro renglón. Para seguir en la página siguiente, llevalo a la esquina de abajo a la derecha; la de arriba a la izquierda vuelve atrás. El menú del subrayado se corre para no tapar el texto. Los botones de ajuste de KOReader siguen como están. Los tiradores solo trabajan mientras los tocás: no queda nada corriendo de fondo.",
+    ["This version of KOReader cannot show highlight handles. The option stays saved and will work after updating KOReader."] = "Esta versión de KOReader no puede mostrar los tiradores de subrayado. La opción queda guardada y va a andar cuando actualices KOReader.",
 }

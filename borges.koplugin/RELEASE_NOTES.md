@@ -8,6 +8,11 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.11.30.2
+
+- New, off by default: Borges > Advanced > Adjust highlights by dragging their ends. A highlight you are making or editing shows a handle at its start and another at its end. Drag one to move that end word by word, also to another line; drag it into the bottom right corner to keep going on the next page, or the top left corner to go back. Works in EPUB and PDF.
+- With that option on, the highlight menu moves out of the way so it never covers the text you are adjusting. The style and color of your highlights stay exactly as KOReader draws them, and KOReader's own adjust buttons keep working.
+
 ## 2026.11.30.1
 
 - When you open a book or wake the reader, the "Continue where you left off on another device" prompt now shows up on its own as soon as Wi-Fi works. Before, if the network took a second longer to answer right after Wi-Fi came on, the check failed quietly and the prompt only appeared after tapping the menu.
