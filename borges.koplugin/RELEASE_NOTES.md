@@ -8,6 +8,10 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.01.1
+
+- Highlight handles: while you drag a handle, the highlight now grows and shrinks with your finger in its own color, like when you select text. Before, a gray highlight looked blank until you let go.
+
 ## 2026.11.30.2
 
 - New, off by default: Borges > Advanced > Adjust highlights by dragging their ends. A highlight you are making or editing shows a handle at its start and another at its end. Drag one to move that end word by word, also to another line; drag it into the bottom right corner to keep going on the next page, or the top left corner to go back. Works in EPUB and PDF.

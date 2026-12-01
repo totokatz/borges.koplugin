@@ -16,9 +16,10 @@
 --   lo único que corre es una comparación por repintado de la página.
 -- * Cero temporizadores. Todo responde a eventos del dedo, que KOReader ya
 --   limita a 5 por segundo en tinta electrónica; además solo se recalcula si
---   el dedo cambió de palabra. Mientras se arrastra se refresca en «fast»
---   (DU) solo el pedazo que cambió; al soltar, un único «ui» limpia el
---   fantasma y devuelve el gris del subrayado.
+--   el dedo cambió de palabra. Mientras se arrastra se refresca en «ui»
+--   SOLO el pedazo que cambió (KOReader, al seleccionar, refresca la
+--   pantalla entera). No «fast»/«a2»: son de un bit, y un subrayado gris se
+--   veía blanco hasta soltar, como si el arrastre no subrayara nada.
 -- * KOReader le manda cada gesto solo al widget de arriba. Con el menú
 --   abierto, las zonas táctiles del lector no reciben nada; por eso los
 --   tiradores escuchan con una capa invisible encima de todo, que toma SOLO
@@ -746,7 +747,7 @@ function HighlightHandles:_grab(h, ges)
     self.drag = drag
     -- Respuesta al apoyar el dedo: el círculo agarrado se ve distinto.
     self:_computeHandles()
-    self:_dirty("fast", h.paint)
+    self:_dirty("ui", h.paint)
 end
 
 function HighlightHandles:_hideDialog()
@@ -754,12 +755,12 @@ function HighlightHandles:_hideDialog()
     if d and self:_isShown(d) then
         -- ButtonDialog cierra con «flashui» (destello). Este diálogo no se
         -- vuelve a usar (al soltar se abre uno nuevo), así que su cierre
-        -- refresca en «fast» y el «ui» del final limpia esa zona.
+        -- refresca en «ui» sin destello.
         local area = (d.movable and d.movable.dimen) or d.dimen
         if area and area.w then
             local r = HandleGeom.rect(area.x, area.y, area.w, area.h)
             d.onCloseWidget = function()
-                self:_dirty("fast", r)
+                self:_dirty("ui", r)
             end
             if self.drag then self.drag.touched = HandleGeom.union(self.drag.touched, r) end
         end
@@ -797,7 +798,8 @@ function HighlightHandles:_move(pos, now, final)
     local dirty = HandleGeom.unionAll({ old_paint, self.paint_rect, changed })
     d.touched = HandleGeom.union(d.touched, dirty)
     -- Si se pasó la página, KOReader ya refresca la pantalla entera.
-    if not turned then self:_dirty("fast", dirty) end
+    -- «ui» y no «fast»: el subrayado gris tiene que verse mientras crece.
+    if not turned then self:_dirty("ui", dirty) end
 end
 
 function HighlightHandles:_turnPage(dir)
