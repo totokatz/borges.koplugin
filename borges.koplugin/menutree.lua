@@ -181,6 +181,21 @@ function MenuTree.build(plugin, deps)
                 show_func = shown("biblioteca.chapters", function() return plugin:hasOpenBook() end),
                 callback = action("biblioteca.chapters", function() plugin:showChapterTimes() end),
             },
+            {
+                -- Funes, el X-Ray sin spoilers, es un plugin aparte. Esta
+                -- entrada sólo aparece mientras no esté instalado (y, recién
+                -- instalado, para pedir el reinicio). Quien no la toca no
+                -- tiene nada nuevo corriendo: la pregunta es un archivo leído
+                -- al abrir el menú.
+                text_func = label("biblioteca.funes", _("Install Funes (who is who, without spoilers)"), function()
+                    return plugin:getFunesEntryLabel()
+                end),
+                help_text = _("Funes shows who is who in the book you are reading, only up to where you have read: characters, places, terms and what happened before. It is a separate plugin; Borges downloads it from your server, checks every file and asks you to restart KOReader. After that it updates itself."),
+                keep_menu_open = true,
+                show_func = shown("biblioteca.funes", function() return plugin:hasFunesEntry() end),
+                enabled_func = enabled("biblioteca.funes", function() return plugin:hasAccountAccess() end),
+                callback = action("biblioteca.funes", function() plugin:installFunes() end),
+            },
         }
     end
 

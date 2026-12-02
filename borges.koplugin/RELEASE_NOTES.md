@@ -8,6 +8,10 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.02.1
+
+- New: Borges > Library > Install Funes. Funes shows who is who in the book you are reading, only up to where you have read: characters, places, terms and what happened before, without spoilers. Borges downloads it from your server, checks every file before installing it and asks you to restart KOReader. The entry only shows while Funes is not installed; after that, Funes updates itself.
+
 ## 2026.12.01.1
 
 - Highlight handles: while you drag a handle, the highlight now grows and shrinks with your finger in its own color, like when you select text. Before, a gray highlight looked blank until you let go.

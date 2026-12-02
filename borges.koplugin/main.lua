@@ -60,6 +60,7 @@ local Attention = require("attention")
 local DeviceState = require("devicestate")
 local HighlightHandles = require("highlighthandles")
 local ChapterTime = require("chaptertime")
+local FunesInstall = require("funesinstall")
 local ui_time_ok, UITime = pcall(require, "ui/time")
 if not ui_time_ok or type(UITime) ~= "table" then UITime = nil end
 local datetime_ok, datetime = pcall(require, "datetime")
@@ -6582,6 +6583,70 @@ end
 
 function HighlightsDeToto:hasCredential()
     return self.device_token ~= nil
+end
+
+-- ============================================================
+-- Funes · instalarlo desde Borges (la primera vez; después se actualiza solo)
+-- ============================================================
+
+--- La carpeta donde KOReader busca plugins: la que contiene a Borges. Así
+-- vale igual en Kobo, Kindle, Android o una instalación de escritorio.
+function HighlightsDeToto:_pluginsDir()
+    local own = self:getPluginDir()
+    return own and own:match("^(.*)/[^/]+$") or (DataStorage:getDataDir() .. "/plugins")
+end
+
+function HighlightsDeToto:_funesInstaller()
+    return FunesInstall.new({
+        plugins_dir = self:_pluginsDir(),
+        web_api = self:getApi(),
+        base_url = self:getBaseUrl(),
+        auth = self:getWebAuth(),
+    })
+end
+
+--- La entrada del menú existe mientras Funes no esté en disco, y también
+--- después de instalarlo hasta reiniciar (para decir que falta reiniciar).
+function HighlightsDeToto:hasFunesEntry()
+    if self._funes_installed_version then return true end
+    return not self:_funesInstaller():isInstalled()
+end
+
+function HighlightsDeToto:getFunesEntryLabel()
+    if self._funes_installed_version then
+        return _("Funes installed: restart KOReader to use it")
+    end
+    return _("Install Funes (who is who, without spoilers)")
+end
+
+function HighlightsDeToto:installFunes()
+    if self._funes_installed_version then
+        local message = T(_("Funes %1 was installed.\nRestart KOReader to start using it."),
+            self._funes_installed_version)
+        if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 10) end
+        return
+    end
+    if not self:isWebConfigured() then
+        self:showInfo(_("Sign in to your account first."), 5)
+        return
+    end
+    self:ensureNetwork(function()
+        local progress = self:showInfoPersist(_("Downloading Funes…"))
+        UIManager:nextTick(function()
+            self:_safecall("funesInstall", function()
+                local ok, result = self:_funesInstaller():install()
+                UIManager:close(progress)
+                if not ok then
+                    self:showInfo(T(_("Could not install Funes: %1\n\nNothing was changed. You can try again from the menu."),
+                        tostring(result or _("unknown error"))), 10)
+                    return
+                end
+                self._funes_installed_version = result
+                local message = T(_("Funes %1 was installed.\nRestart KOReader to start using it."), result)
+                if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 12) end
+            end)
+        end)
+    end)
 end
 
 function HighlightsDeToto:hasAccountAccess()
