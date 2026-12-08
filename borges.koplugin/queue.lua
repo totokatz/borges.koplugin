@@ -1015,9 +1015,12 @@ Queue.UNSUPPORTED_RETRY_SECONDS = 24 * 60 * 60
 Queue.OPTIONAL_EVENT_TYPES = {
     ["reading_span.recorded"] = true,
     ["device_state.recorded"] = true,
+    ["battery.recorded"] = true,
     ["lookup.recorded"] = true,
     ["link.followed"] = true,
     ["selection.recorded"] = true,
+    -- El estado del libro (sql/060): un servidor viejo no lo conoce.
+    ["book_status.changed"] = true,
 }
 
 local UNSUPPORTED_CODES = { unsupported_event_type = true, unsupported_event_version = true }

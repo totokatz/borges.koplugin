@@ -443,5 +443,13 @@ return {
     ["Funes shows who is who in the book you are reading, only up to where you have read: characters, places, terms and what happened before. It is a separate plugin; Borges downloads it from your server, checks every file and asks you to restart KOReader. After that it updates itself."] = "Funes te muestra quién es quién en el libro que estás leyendo, sólo hasta donde leíste: personajes, lugares, términos y lo que pasó antes. Es un plugin aparte: Borges lo baja de tu servidor, verifica cada archivo y te pide reiniciar KOReader. Después se actualiza solo.",
     ["Funes %1 was installed.\nRestart KOReader to start using it."] = "Funes %1 quedó instalado.\nReiniciá KOReader para empezar a usarlo.",
     ["Downloading Funes…"] = "Bajando Funes…",
+    ["Install Borges Home"] = "Instalar Borges Home",
+    ["Borges Home installed: restart KOReader to use it"] = "Borges Home instalado: reiniciá KOReader para usarlo",
+    ["Borges Home is a home screen for your reader: the book you are reading, your reading diary and the battery, from what is already on the device. It never uses Wi-Fi for that. It is a separate plugin; Borges downloads it from your server, checks every file and asks you to restart KOReader. After that it updates itself."] = "Borges Home es una pantalla de inicio para tu lector: el libro que estás leyendo, tu diario de lectura y la batería, con lo que ya está en el aparato. Para eso nunca usa el Wi-Fi. Es un plugin aparte: Borges lo baja de tu servidor, verifica cada archivo y te pide reiniciar KOReader. Después se actualiza solo.",
+    ["Borges Home %1 was installed.\nRestart KOReader to start using it."] = "Borges Home %1 quedó instalado.\nReiniciá KOReader para empezar a usarlo.",
+    ["Downloading Borges Home…"] = "Bajando Borges Home…",
+    ["Borges Home is already installed. Open it from the KOReader menu."] = "Borges Home ya está instalado. Abrilo desde el menú de KOReader.",
+    ["Could not install Borges Home: %1\n\nNothing was changed. You can try again from the menu."] = "No se pudo instalar Borges Home: %1\n\nNo se cambió nada. Podés volver a intentarlo desde el menú.",
     ["Could not install Funes: %1\n\nNothing was changed. You can try again from the menu."] = "No se pudo instalar Funes: %1\n\nNo se cambió nada. Podés volver a intentarlo desde el menú.",
+    -- Borges Home (pantalla de inicio en KOReader)
 }

@@ -182,6 +182,20 @@ function MenuTree.build(plugin, deps)
                 callback = action("biblioteca.chapters", function() plugin:showChapterTimes() end),
             },
             {
+                -- Borges Home, la pantalla de inicio, es un plugin aparte
+                -- (borgeshome.koplugin). Igual que Funes: la entrada sólo
+                -- aparece mientras no esté instalada (y, recién instalada,
+                -- para pedir el reinicio).
+                text_func = label("biblioteca.home", _("Install Borges Home"), function()
+                    return plugin:getHomeEntryLabel()
+                end),
+                help_text = _("Borges Home is a home screen for your reader: the book you are reading, your reading diary and the battery, from what is already on the device. It never uses Wi-Fi for that. It is a separate plugin; Borges downloads it from your server, checks every file and asks you to restart KOReader. After that it updates itself."),
+                keep_menu_open = true,
+                show_func = shown("biblioteca.home", function() return plugin:hasHomeEntry() end),
+                enabled_func = enabled("biblioteca.home", function() return plugin:hasAccountAccess() end),
+                callback = action("biblioteca.home", function() plugin:installHome() end),
+            },
+            {
                 -- Funes, el X-Ray sin spoilers, es un plugin aparte. Esta
                 -- entrada sólo aparece mientras no esté instalado (y, recién
                 -- instalado, para pedir el reinicio). Quien no la toca no

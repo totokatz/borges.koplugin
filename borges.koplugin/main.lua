@@ -58,6 +58,7 @@ local ReadingLog = require("readinglog")
 local NavCause = require("navcause")
 local Attention = require("attention")
 local DeviceState = require("devicestate")
+local BatteryMeter = require("batterymeter")
 local HighlightHandles = require("highlighthandles")
 local ChapterTime = require("chaptertime")
 local FunesInstall = require("funesinstall")
@@ -3123,6 +3124,8 @@ function HighlightsDeToto:onCloseDocument()
     if self._enqueueDeviceStates then self:_safecall("deviceStates", function() self:_enqueueDeviceStates() end) end
     -- El indice del libro, si cambio desde la ultima vez (tiempo por capitulo).
     if self._enqueueChapterToc then self:_safecall("chapterToc", function() self:_enqueueChapterToc() end) end
+    -- El estado del libro (leyendo / terminado / en pausa), si cambio.
+    self:_safecall("bookStatus", function() require("bookstatus").enqueue(self) end)
     -- 4. Persist the statistics delta for the same background drain.
     self:_safecall("statsSync", function()
         self:syncPageStatsDelta(true)
@@ -3204,6 +3207,8 @@ function HighlightsDeToto:_noteScreenMoved(kind, pos, page)
     -- pantalla (este aviso es sincronico): se lee aca, en memoria. Ni disco ni
     -- reloj nuevo: getTime y el standby ya estan leidos en este tick.
     if self._nav or self._attention then pcall(self._attentionNoteMove, self, self._screen_move) end
+    -- Bateria por estado: un entero; la corriente, a lo sumo una vez por minuto.
+    if Shared.battery then pcall(Shared.battery.page, Shared.battery) end
 end
 
 -- ============================================================
@@ -3566,10 +3571,70 @@ function HighlightsDeToto:_deviceStateStore()
     return Shared.device_state
 end
 
+--- Bateria por estado (batterymeter.lua): uno por proceso, como las muestras.
+function HighlightsDeToto:_batteryMeter()
+    if not Shared.battery then
+        local ok_settings, LuaSettings = pcall(require, "luasettings")
+        local meter = BatteryMeter.new({
+            Device = Device, powerd = Device.powerd, NetworkMgr = NetworkMgr, os = os, io = io,
+            settings_dir = DataStorage:getSettingsDir(),
+            LuaSettings = ok_settings and LuaSettings or nil,
+        })
+        meter:probe()
+        BatteryMeter.installRefreshCounter(Device.screen, meter)
+        if UITime then
+            BatteryMeter.installSyncTimer(SyncV2, meter, function() return UITime.to_ms(UITime.now()) end)
+        end
+        Shared.battery = meter
+    end
+    return Shared.battery
+end
+
+--- Los bordes de los tramos de bateria: los mismos avisos que las muestras,
+-- mas el Wi-Fi. Comparte el interruptor de las condiciones de lectura.
+function HighlightsDeToto:_batteryNote(trigger, ctx)
+    if not self:isDeviceStateEnabled() then return end
+    local ok, err = pcall(function()
+        ctx = ctx or {}
+        if ctx.reading == nil then ctx.reading = self.book_hash ~= nil and not self._closed end
+        self:_batteryMeter():note(trigger, ctx)
+    end)
+    if not ok then logger.warn("Borges: battery error:", err) end
+end
+
+--- Los tramos de bateria a la cola (`battery.recorded`, de a 100). Viajan en
+-- las mismas escrituras que las muestras: ninguna escritura nueva.
+function HighlightsDeToto:_enqueueBatterySegments()
+    local meter = Shared.battery
+    if not meter or meter:count() == 0 or not self.sync_v2 then return 0 end
+    local segments = meter:drain()
+    if not self:isDeviceStateEnabled() then return 0 end
+    local device_id = tostring(self.paired_device_id or self.device_id or "reader")
+    local sources = meter:sourceNames()
+    local enqueued = 0
+    for first = 1, #segments, 100 do
+        local group = {}
+        for i = first, math.min(first + 99, #segments) do table.insert(group, BatteryMeter.wire(segments[i])) end
+        local head, tail = group[1], group[#group]
+        enqueued = enqueued + 1
+        self.sync_v2:enqueue({
+            event_type = "battery.recorded",
+            aggregate_type = "battery",
+            aggregate_id = "battery:" .. device_id .. ":" .. string.format("%.0f", head.start_ms or 0)
+                .. ":" .. enqueued,
+            occurred_at = os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor((tail.end_ms or 0) / 1000)),
+            time_precision = "exact",
+            payload = { v = 1, sources = sources, segments = group },
+        }, { defer = true })
+    end
+    return enqueued
+end
+
 --- Una muestra de condiciones. Solo desde avisos de KOReader y de los momentos
 -- en que el plugin ya escribe: nunca al pasar pagina.
 function HighlightsDeToto:_sampleDeviceState(trigger)
     if self._closed or not self:isDeviceStateEnabled() then return end
+    if self._batteryNote then self:_batteryNote(trigger) end
     local ok, err = pcall(function()
         local store = self:_deviceStateStore()
         -- Dormir puede avisarse dos veces (al cortar la red y al suspender).
@@ -3588,8 +3653,10 @@ end
 -- en palabras apagado, un lector que solo duerme y despierta), salen solas en
 -- la proxima escritura que ya ocurre, antes de que el tope de 200 las recorte.
 local DEVICE_STATE_PILE = 150
+local BATTERY_PILE = 60
 function HighlightsDeToto:_deviceStatesPiledUp()
     local store = Shared.device_state
+    if Shared.battery and Shared.battery:count() >= BATTERY_PILE then return true end
     return store ~= nil and store:count() >= DEVICE_STATE_PILE
 end
 
@@ -3597,6 +3664,7 @@ end
 -- libro. Lo llaman los mismos lugares que encolan los tramos de F1: no agrega
 -- ninguna escritura. Devuelve cuantos eventos encolo.
 function HighlightsDeToto:_enqueueDeviceStates()
+    if self._enqueueBatterySegments then self:_safecall("batterySegments", function() self:_enqueueBatterySegments() end) end
     local store = Shared.device_state
     if not store or store:count() == 0 or not self.sync_v2 then return 0 end
     local samples = store:drain()
@@ -3679,6 +3747,7 @@ function HighlightsDeToto:toggleDeviceStateCapture()
     self.capture_device_state = not self:isDeviceStateEnabled()
     -- Apagar no manda nada mas: lo que estaba en memoria se descarta.
     if not self.capture_device_state and Shared.device_state then Shared.device_state:drain() end
+    if not self.capture_device_state and Shared.battery then Shared.battery:drain() end
     self:saveSyncState()
 end
 
@@ -3805,6 +3874,7 @@ function HighlightsDeToto:_applyReadingPace(response)
     if self.ui and self.ui.doc_settings then
         self.ui.doc_settings:saveSetting("borges_reading_pace", {
             book = self._server_pace.book, account = self._server_pace.account, at = os.time(),
+            pages_at_measure = type(pace.pages_at_measure) == "table" and pace.pages_at_measure or nil,
         })
     end
 end
@@ -4273,9 +4343,13 @@ function HighlightsDeToto:onSaveSettings()
     if not NetworkMgr:isConnected() then
         self:_safecall("saveSettingsProgress", function() progress = self:_enqueueProgressV2(false, true) end)
     end
+    -- El estado del libro sale si cambio (KOReader no avisa): es raro, asi que
+    -- puede armar su propia escritura de la cola.
+    local status_changed = false
+    self:_safecall("saveSettingsStatus", function() status_changed = require("bookstatus").enqueue(self) end)
     -- El indice (tiempo por capitulo) solo viaja en una escritura que ya
     -- ocurre, y aca KOReader guarda despues el sidecar con la marca de enviado.
-    if spans > 0 or progress then
+    if spans > 0 or progress or status_changed then
         if self._enqueueChapterToc then self:_safecall("saveSettingsToc", function() self:_enqueueChapterToc() end) end
         self:_safecall("saveSettingsSave", function() self.queue:flush() end)
     end
@@ -4458,6 +4532,7 @@ function HighlightsDeToto:onNetworkConnecting()
 end
 
 function HighlightsDeToto:onNetworkConnected()
+    if self._batteryNote then self:_batteryNote("wifi", { wifi = true }) end
     if Shared.wifi_edge then return end
     if self._reading_wifi_cancelled then return end
     -- Todas las instancias reciben este aviso. La conexion silenciosa la toma
@@ -4512,6 +4587,7 @@ end
 -- suspend path, etc). This is the last chance to use the existing connection:
 -- on Kobo, KOReader disables WiFi before broadcasting Suspend.
 function HighlightsDeToto:onNetworkDisconnecting()
+    if self._batteryNote then self:_batteryNote("wifi", { wifi = false }) end
     -- El plugin apaga el Wi-Fi que el mismo prendio, con todo ya enviado: no
     -- hay "ultima oportunidad" que aprovechar ni cartel que mostrar.
     if Shared.wifi_closing then return end
@@ -6586,7 +6662,9 @@ function HighlightsDeToto:hasCredential()
 end
 
 -- ============================================================
--- Funes · instalarlo desde Borges (la primera vez; después se actualiza solo)
+-- Funes y Borges Home · instalarlos desde Borges (la primera vez; después
+-- cada uno se actualiza solo). El mismo instalador (funesinstall.lua) con
+-- otro `target`.
 -- ============================================================
 
 --- La carpeta donde KOReader busca plugins: la que contiene a Borges. Así
@@ -6596,8 +6674,9 @@ function HighlightsDeToto:_pluginsDir()
     return own and own:match("^(.*)/[^/]+$") or (DataStorage:getDataDir() .. "/plugins")
 end
 
-function HighlightsDeToto:_funesInstaller()
+function HighlightsDeToto:_funesInstaller(target)
     return FunesInstall.new({
+        target = target or "funes",
         plugins_dir = self:_pluginsDir(),
         web_api = self:getApi(),
         base_url = self:getBaseUrl(),
@@ -6643,6 +6722,56 @@ function HighlightsDeToto:installFunes()
                 end
                 self._funes_installed_version = result
                 local message = T(_("Funes %1 was installed.\nRestart KOReader to start using it."), result)
+                if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 12) end
+            end)
+        end)
+    end)
+end
+
+--- Borges Home, la pantalla de inicio: mismo recorrido que Funes. La entrada
+--- existe mientras no esté en disco y, recién instalada, para pedir reiniciar.
+function HighlightsDeToto:hasHomeEntry()
+    if self._home_installed_version then return true end
+    return not self:_funesInstaller("borgeshome"):isInstalled()
+end
+
+function HighlightsDeToto:getHomeEntryLabel()
+    if self._home_installed_version then
+        return _("Borges Home installed: restart KOReader to use it")
+    end
+    return _("Install Borges Home")
+end
+
+function HighlightsDeToto:installHome()
+    if self._home_installed_version then
+        local message = T(_("Borges Home %1 was installed.\nRestart KOReader to start using it."),
+            self._home_installed_version)
+        if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 10) end
+        return
+    end
+    -- KOReader no esconde una entrada por `show_func`: si ya esta en disco,
+    -- decirlo en vez de intentar instalar encima.
+    if self:_funesInstaller("borgeshome"):isInstalled() then
+        self:showInfo(_("Borges Home is already installed. Open it from the KOReader menu."), 6)
+        return
+    end
+    if not self:isWebConfigured() then
+        self:showInfo(_("Sign in to your account first."), 5)
+        return
+    end
+    self:ensureNetwork(function()
+        local progress = self:showInfoPersist(_("Downloading Borges Home…"))
+        UIManager:nextTick(function()
+            self:_safecall("homeInstall", function()
+                local ok, result = self:_funesInstaller("borgeshome"):install()
+                UIManager:close(progress)
+                if not ok then
+                    self:showInfo(T(_("Could not install Borges Home: %1\n\nNothing was changed. You can try again from the menu."),
+                        tostring(result or _("unknown error"))), 10)
+                    return
+                end
+                self._home_installed_version = result
+                local message = T(_("Borges Home %1 was installed.\nRestart KOReader to start using it."), result)
                 if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 12) end
             end)
         end)

@@ -8,6 +8,14 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.08.1
+
+- New: Borges > Library > Install Borges Home. Borges Home is a home screen for KOReader with the book you are reading, today's pages and minutes, your reading diary and the battery. It is its own plugin and works offline, from the book files and KOReader's reading statistics. Borges downloads it from your server, checks every file and asks you to restart KOReader.
+- When you mark a book as finished, on hold or reading in KOReader, Borges now gets it: a finished book counts as finished even if you stopped a few pages before the end, and rereading it keeps the date you first finished it.
+- Battery by state: Borges now tells apart what the battery spends while you read, while the reader sits idle and while it sleeps, with the light and Wi-Fi of each moment. Borges Home shows it in its Battery tab.
+- Pages at your measure: Borges counts the pages you read in your usual font size and layout, so making the letters bigger no longer inflates the count.
+- The home screen that came inside Borges moved to Borges Home.
+
 ## 2026.12.02.1
 
 - New: Borges > Library > Install Funes. Funes shows who is who in the book you are reading, only up to where you have read: characters, places, terms and what happened before, without spoilers. Borges downloads it from your server, checks every file before installing it and asks you to restart KOReader. The entry only shows while Funes is not installed; after that, Funes updates itself.

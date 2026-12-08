@@ -1,10 +1,15 @@
 -- ============================================================
--- Instalar Funes desde Borges
+-- Instalar un plugin hermano desde Borges: Funes o Borges Home
 --
--- Funes (el X-Ray sin spoilers) es un plugin aparte, `funes.koplugin`, que
--- el servidor reparte igual que a Borges: manifiesto con el sha256 de cada
--- archivo en /api/plugin/funes/manifest y cada archivo en /file. Borges sólo
--- sabe instalarlo la PRIMERA vez; después Funes se actualiza solo.
+-- Funes (el X-Ray sin spoilers, `funes.koplugin`) y Borges Home (la pantalla
+-- de inicio, `borgeshome.koplugin`) son plugins aparte que el servidor
+-- reparte igual que a Borges: manifiesto con el sha256 de cada archivo en
+-- /api/plugin/<nombre>/manifest y cada archivo en /file. Borges sólo sabe
+-- instalarlos la PRIMERA vez; después cada uno se actualiza solo.
+--
+-- `opts.target` elige cuál ("funes" si no se dice, como antes de que
+-- existiera Borges Home). Lo único que cambia entre los dos es el nombre: la
+-- carpeta, la temporal y las rutas del servidor (ver TARGETS).
 --
 -- La instalación es atómica: todo baja a una carpeta temporal al lado de los
 -- plugins (`.funes-install-tmp`, con punto: KOReader sólo carga carpetas que
@@ -20,10 +25,32 @@
 local FunesInstall = {}
 FunesInstall.__index = FunesInstall
 
-FunesInstall.DIR_NAME = "funes.koplugin"
-FunesInstall.TMP_NAME = ".funes-install-tmp"
-FunesInstall.MANIFEST_PATH = "/api/plugin/funes/manifest"
-FunesInstall.FILE_PREFIX = "^/api/plugin/funes/file%?path="
+-- Lo que cambia de un plugin a otro. `plugin` es el nombre interno que dice
+-- el manifiesto del servidor (server/routes/plugin.js, mapa PLUGINS).
+local function target(name)
+    return {
+        plugin = name,
+        dir_name = name .. ".koplugin",
+        tmp_name = "." .. name .. "-install-tmp",
+        manifest_path = "/api/plugin/" .. name .. "/manifest",
+        file_prefix = "^/api/plugin/" .. name .. "/file%?path=",
+    }
+end
+FunesInstall.TARGETS = {
+    funes = target("funes"),
+    borgeshome = target("borgeshome"),
+}
+local DEFAULT_TARGET = "funes"
+
+local function targetOf(name)
+    return FunesInstall.TARGETS[name or DEFAULT_TARGET]
+end
+
+-- Los de Funes, como antes (quien los leía sigue leyendo lo mismo).
+FunesInstall.DIR_NAME = FunesInstall.TARGETS.funes.dir_name
+FunesInstall.TMP_NAME = FunesInstall.TARGETS.funes.tmp_name
+FunesInstall.MANIFEST_PATH = FunesInstall.TARGETS.funes.manifest_path
+FunesInstall.FILE_PREFIX = FunesInstall.TARGETS.funes.file_prefix
 
 local MAX_FILES = 200
 local MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -95,10 +122,12 @@ local function defaultFilesystem()
     }
 end
 
---- opts = { plugins_dir, web_api, base_url, auth, filesystem?, sha256_file?, syntax_check? }
+--- opts = { target?, plugins_dir, web_api, base_url, auth, filesystem?, sha256_file?, syntax_check? }
 function FunesInstall.new(opts)
     opts = opts or {}
     local self = setmetatable({}, FunesInstall)
+    self.target = targetOf(opts.target)
+    if not self.target then error("FunesInstall: unknown target " .. tostring(opts.target)) end
     self.plugins_dir = opts.plugins_dir
     self.web_api = opts.web_api
     self.base_url = opts.base_url
@@ -118,16 +147,16 @@ function FunesInstall.new(opts)
 end
 
 function FunesInstall:targetDir()
-    return self.plugins_dir and (self.plugins_dir .. "/" .. FunesInstall.DIR_NAME) or nil
+    return self.plugins_dir and (self.plugins_dir .. "/" .. self.target.dir_name) or nil
 end
 
---- ¿Hay un Funes en disco? (con su _meta.lua; una carpeta vacía no cuenta)
+--- ¿Está el plugin en disco? (con su _meta.lua; una carpeta vacía no cuenta)
 function FunesInstall:isInstalled()
     local dir = self:targetDir()
     return dir ~= nil and self.filesystem.exists(dir .. "/_meta.lua")
 end
 
---- Versión del Funes instalado, o nil.
+--- Versión del plugin instalado, o nil.
 function FunesInstall:installedVersion()
     local dir = self:targetDir()
     if not dir then return nil end
@@ -136,12 +165,15 @@ function FunesInstall:installedVersion()
 end
 
 function FunesInstall:manifestUrl()
-    return tostring(self.base_url or "") .. FunesInstall.MANIFEST_PATH .. "?integrity=1"
+    return tostring(self.base_url or "") .. self.target.manifest_path .. "?integrity=1"
 end
 
---- Valida el manifiesto. Devuelve true o false, código.
-function FunesInstall.validate(manifest)
-    if type(manifest) ~= "table" or manifest.plugin ~= "funes" then return false, "invalid_manifest" end
+--- Valida el manifiesto de `target_name` ("funes" si no se dice).
+--- Devuelve true o false, código.
+function FunesInstall.validate(manifest, target_name)
+    local spec = targetOf(target_name)
+    if not spec then return false, "invalid_manifest" end
+    if type(manifest) ~= "table" or manifest.plugin ~= spec.plugin then return false, "invalid_manifest" end
     if manifest.install_mode ~= "overlay" then return false, "invalid_manifest" end
     if manifest.channel ~= nil and manifest.channel ~= "stable" then return false, "not_stable" end
     if manifest.prerelease == true or not isStableVersion(manifest.version) then return false, "not_stable" end
@@ -154,7 +186,7 @@ function FunesInstall.validate(manifest)
             return false, "unsafe_path"
         end
         seen[file.path] = true
-        if type(file.download_url) ~= "string" or not file.download_url:match(FunesInstall.FILE_PREFIX) then
+        if type(file.download_url) ~= "string" or not file.download_url:match(spec.file_prefix) then
             return false, "unsafe_url"
         end
         if type(file.size) ~= "number" or file.size < 0 or file.size ~= math.floor(file.size)
@@ -176,7 +208,7 @@ end
 function FunesInstall:fetchManifest()
     local manifest, err = self.web_api:getJSON(self:manifestUrl(), self.auth, true)
     if not manifest then return nil, err end
-    local valid, code = FunesInstall.validate(manifest)
+    local valid, code = FunesInstall.validate(manifest, self.target.plugin)
     if not valid then return nil, code end
     return manifest
 end
@@ -191,11 +223,11 @@ function FunesInstall:install(manifest)
         manifest, err = self:fetchManifest()
         if not manifest then return false, err or "request_failed" end
     else
-        local valid, code = FunesInstall.validate(manifest)
+        local valid, code = FunesInstall.validate(manifest, self.target.plugin)
         if not valid then return false, code end
     end
 
-    local tmp = self.plugins_dir .. "/" .. FunesInstall.TMP_NAME
+    local tmp = self.plugins_dir .. "/" .. self.target.tmp_name
     local target = self:targetDir()
     fs.remove_tree(tmp)
     if not fs.mkdir(tmp) then return false, "no_temp_dir" end
@@ -223,7 +255,7 @@ function FunesInstall:install(manifest)
     local version = staged and staged:match("return%s+[\"']([^\"']+)[\"']") or nil
     if version ~= manifest.version then return fail("version_mismatch") end
 
-    -- Último chequeo y el único paso que hace visible a Funes: renombrar.
+    -- Último chequeo y el único paso que hace visible al plugin: renombrar.
     if fs.exists(target .. "/_meta.lua") then return fail("already_installed") end
     fs.remove_tree(target) -- una carpeta vacía o rota de un intento anterior
     if not fs.rename(tmp, target) then return fail("rename_failed") end
