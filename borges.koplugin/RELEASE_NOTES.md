@@ -8,6 +8,12 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.15.3
+
+- Si tenés Funes, sus fichas nuevas bajan solas con la misma conexión que usa Borges: al abrir un libro, al despertar el lector y al dormirlo. No prende el Wi-Fi de más: espera a que terminen los dos y lo apaga.
+
+- If you use Funes, its new descriptions now download over the same connection Borges uses: when you open a book, wake the reader or put it to sleep. Wi-Fi is not turned on any extra times; it goes off once both are done.
+
 ## 2026.12.15.2
 
 - Biblioteca queda para descargar libros y elegir la carpeta. Para instalar Home o Funes, entrá en Plugins y actualizaciones.

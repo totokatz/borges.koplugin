@@ -182,6 +182,9 @@ local WIFI_OFF_MAX_TRIES = 8
 -- Segundos que KOReader espera antes de dormir mientras el plugin conecta y
 -- sube la lectura. KOReader da 15 y conectar tarda ~10 en un lector real.
 local SLEEP_UPLOAD_WINDOW = 30
+-- Lo que se le da a Funes, ya subida la lectura, para bajar las fichas nuevas
+-- antes de dormir (su propio plazo es de 10 s mas 5 de margen).
+local SLEEP_FUNES_WINDOW = 16
 -- Segundos que se le dan a la conexion en segundo plano antes de darla por
 -- fallida. El script de KOReader se rinde solo a los 15.
 -- KOReader cuenta 180 consultas, no segundos: en un lector real se rinde a los
@@ -243,7 +246,9 @@ local Shared = { queue = nil, queue_dir = nil, live = nil,
     -- reciben el mismo Suspend y el mismo NetworkDisconnecting, y tiene que
     -- salir uno solo (ver `_drainQueueBlocking`). Y si ya salio en esta
     -- suspension: se borra al despertar.
-    sleep_exchange_at = nil, sleep_exchange_this_suspension = false }
+    sleep_exchange_at = nil, sleep_exchange_this_suspension = false,
+    -- El Wi-Fi prendido para dormir sigue abierto esperando a Funes.
+    wifi_sleep_open = false }
 
 --- Correr algo que prende el Wi-Fi sin los carteles de KOReader.
 --
@@ -2202,6 +2207,9 @@ function HighlightsDeToto:_runConnectedSync(reason, options)
                     return false, pull_err
                 end
             else
+                -- La red anda y nadie espera: Funes pregunta si hay fichas
+                -- nuevas mientras corre el envio, con la misma conexion.
+                self:_syncFunes(false)
                 -- Las paginas leidas desde la ultima vez se encolan aca y
                 -- viajan en el mismo envio que el resto. Antes tenian su propio
                 -- temporizador a los dos minutos, con su propio pedido, que
@@ -2878,6 +2886,7 @@ end
 -- plugin y no lo va a apagar.
 function HighlightsDeToto:_keepWifi()
     Shared.wifi_owned, Shared.wifi_quiet = false, nil
+    Shared.wifi_sleep_open = false
     self._wifi_off_wait = nil
     if self._wifi_off_task then
         UIManager:unschedule(self._wifi_off_task)
@@ -2909,6 +2918,27 @@ function HighlightsDeToto:_finishOwnedWifiSync()
         self._network_update_task()
     end
     self:_scheduleWifiOff(WIFI_OFF_GRACE)
+end
+
+--- Funes (el plugin hermano, opcional) no prende el Wi-Fi: aprovecha el que
+-- Borges ya prendio. Es UN pedido, en un proceso hijo, que casi siempre vuelve
+-- «sin cambios». Sin Funes, o con uno viejo, no pasa nada.
+-- @return boolean true si Funes arranco un pedido
+function HighlightsDeToto:_syncFunes(sleeping)
+    local funes = self.ui and self.ui.funes
+    if type(funes) ~= "table" or type(funes.syncWithBorges) ~= "function"
+        or type(funes.whenIdle) ~= "function" then return false end
+    local ok, started = pcall(funes.syncWithBorges, funes, { sleeping = sleeping == true })
+    if not ok then logger.warn("Borges: Funes could not sync:", tostring(started)) end
+    return ok and started == true
+end
+
+--- Llama a `fn` cuando Funes termine; false si no tiene nada en curso.
+function HighlightsDeToto:_whenFunesIdle(fn)
+    local funes = self.ui and self.ui.funes
+    if type(funes) ~= "table" or type(funes.whenIdle) ~= "function" then return false end
+    local ok, waiting = pcall(funes.whenIdle, funes, fn)
+    return ok and waiting == true
 end
 
 --- Mientras algo de esto siga en curso, el Wi-Fi hace falta.
@@ -2948,6 +2978,14 @@ function HighlightsDeToto:_closeOwnedWifi(tries)
         -- Las operaciones sin aviso de fin conservan la política acotada.
         logger.info("Borges: Wi-Fi left on, sync still has work pending")
         Shared.wifi_owned = false
+        return
+    end
+    -- Lo ultimo: Funes avisa al terminar, sin sondear. Cada pedido suyo tiene
+    -- plazo, asi que el aviso siempre llega mientras el libro siga abierto.
+    if self:_whenFunesIdle(function()
+        if self._wifi_off_wait == "funes" then self:_scheduleWifiOff(WIFI_OFF_GRACE) end
+    end) then
+        self._wifi_off_wait = "funes"
         return
     end
     logger.info("Borges: sync finished, turning off the Wi-Fi it had turned on")
@@ -2992,14 +3030,36 @@ function HighlightsDeToto:_uploadBeforeSleep()
         Shared.wifi_edge = false
         if not self._background_suspended or self._closed then return end
         if quiet_failed then self:_noteQuietMiss() end
-        self:_safecall("sleepUpload", function() self:_drainQueueBlocking(true) end)
-        Shared.wifi_closing = true
-        pcall(NetworkMgr.disableWifi, NetworkMgr)
-        Shared.wifi_closing = false
-        -- Listo: no hace falta esperar el resto de la ventana para dormir.
-        if self._background_suspended and Device.screen_saver_mode == true then
-            pcall(Device.rescheduleSuspend, Device, 2)
+        local uploaded
+        self:_safecall("sleepUpload", function() uploaded = self:_drainQueueBlocking(true) end)
+        Shared.wifi_sleep_open = true
+        local function finish()
+            if not Shared.wifi_sleep_open then return end -- la persona tomo la red
+            Shared.wifi_sleep_open = false
+            if not self._background_suspended then
+                -- Desperto mientras Funes bajaba: este Wi-Fi sigue siendo del
+                -- plugin, que lo apaga cuando termine lo del despertar.
+                if NetworkMgr:isWifiOn() then self:_ownWifi() end
+                return
+            end
+            Shared.wifi_closing = true
+            pcall(NetworkMgr.disableWifi, NetworkMgr)
+            Shared.wifi_closing = false
+            -- Listo: no hace falta esperar el resto de la ventana para dormir.
+            if Device.screen_saver_mode == true then
+                pcall(Device.rescheduleSuspend, Device, 2)
+            end
         end
+        -- Lo leido ya subio. Con la misma conexion, Funes baja las fichas
+        -- nuevas: quedan en el lector para leer sin Wi-Fi. No bloquea: si
+        -- tarda mas que su ventana, KOReader corta y se vuelve a probar.
+        if uploaded and self:_syncFunes(true) and self:_whenFunesIdle(finish) then
+            if Device.screen_saver_mode == true then
+                pcall(Device.rescheduleSuspend, Device, SLEEP_FUNES_WINDOW)
+            end
+            return
+        end
+        finish()
       end)
     end)
     if not ok or status == false then
@@ -4551,6 +4611,8 @@ function HighlightsDeToto:onResume()
     self._background_suspended = false
     self._reading_wifi_cancelled = false
     Shared.wifi_edge, Shared.wifi_auto_closed = false, false
+    -- KOReader ya corto el Wi-Fi de dormir: lo que se prenda ahora es otro.
+    if Shared.wifi_sleep_open and not NetworkMgr:isWifiOn() then Shared.wifi_sleep_open = false end
     Shared.sleep_exchange_this_suspension = false
     if self.pairing_state then self:watchDevicePairing(self.pairing_state, false) end
     self:_safecall("onResume", function()
