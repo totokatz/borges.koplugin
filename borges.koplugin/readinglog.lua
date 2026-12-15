@@ -69,6 +69,7 @@ function ReadingLog:new(opts)
     log.cache_size = opts.cache_size or 512
     log.scroll_settle_ms = opts.scroll_settle_ms or 400
     log.closed = {}
+    log.unresolved_from = 1
     log.open = nil
     log.dropped = 0
     log.cache = {}
@@ -127,6 +128,7 @@ function ReadingLog:close(fields, now_ms)
         self.dropped = self.dropped + 1
         return span
     end
+    if not span.resolved then span._closed_index = #self.closed + 1 end
     table.insert(self.closed, span)
     self:_account(span)
     return span
@@ -187,9 +189,16 @@ end
 function ReadingLog:unresolved(limit)
     limit = limit or math.huge
     local out = {}
-    for _, span in ipairs(self.closed) do
+    -- Los tramos cerrados y resueltos son definitivos. Sólo se vuelve
+    -- al primero que quedó pendiente (por ejemplo, durante una selección).
+    for i = self.unresolved_from, #self.closed do
         if #out >= limit then return out end
-        if not span.resolved then out[#out + 1] = span end
+        local span = self.closed[i]
+        if not span.resolved then
+            out[#out + 1] = span
+        elseif #out == 0 then
+            self.unresolved_from = i + 1
+        end
     end
     if self.open and not self.open.resolved and #out < limit then
         out[#out + 1] = self.open
@@ -218,23 +227,45 @@ function ReadingLog:_cover(span)
     local from, to, words = span.percent_start, span.percent_end, span.words
     if type(from) ~= "number" or type(to) ~= "number" or type(words) ~= "number" then return end
     if to <= from or words <= 0 then return end
-    self.coverage = self.coverage or {}
+    if not self.coverage then self.coverage = {} end
     local added = to - from
-    local merged = { from, to }
-    local rest = {}
-    for _, range in ipairs(self.coverage) do
-        if range[2] < merged[1] or range[1] > merged[2] then
-            table.insert(rest, range)
-        else
-            local overlap = math.min(range[2], to) - math.max(range[1], from)
-            if overlap > 0 then added = added - overlap end
-            merged[1] = math.min(merged[1], range[1])
-            merged[2] = math.max(merged[2], range[2])
+    local ranges = self.coverage
+    local tail = ranges[#ranges]
+    if not tail or from >= tail[2] then
+        if tail and from == tail[2] then tail[2] = to
+        else ranges[#ranges + 1] = { from, to } end
+        self.covered = (self.covered or 0) + added
+        self.covered_words = (self.covered_words or 0) + words
+        return
+    end
+    -- Intervalos ordenados y disjuntos. Buscar el primer contacto y
+    -- fusionar sólo los que se tocan, sin copiar ni reordenar el resto.
+    local first, high = 1, #ranges + 1
+    while first < high do
+        local mid = math.floor((first + high) / 2)
+        if ranges[mid][2] < from then first = mid + 1 else high = mid end
+    end
+    local last, left, right = first, from, to
+    while ranges[last] and ranges[last][1] <= right do
+        local range = ranges[last]
+        local overlap = math.min(range[2], to) - math.max(range[1], from)
+        if overlap > 0 then added = added - overlap end
+        left, right = math.min(left, range[1]), math.max(right, range[2])
+        last = last + 1
+    end
+    if last == first then
+        table.insert(ranges, first, { left, right })
+    else
+        ranges[first][1], ranges[first][2] = left, right
+        if last > first + 1 then
+            local dst = first + 1
+            for i = last, #ranges do
+                ranges[dst] = ranges[i]
+                dst = dst + 1
+            end
+            for i = #ranges, dst, -1 do ranges[i] = nil end
         end
     end
-    table.insert(rest, merged)
-    table.sort(rest, function(a, b) return a[1] < b[1] end)
-    self.coverage = rest
     if added > 0 then
         self.covered = (self.covered or 0) + added
         self.covered_words = (self.covered_words or 0) + words * (added / (to - from))
@@ -260,29 +291,22 @@ end
 
 function ReadingLog:rememberCount(xp0, xp1, words, chars)
     local key = cacheKey(xp0, xp1)
-    if self.cache[key] then
-        self.cache[key] = { words, chars }
-        return
+    if self.cache_size <= 0 then return end
+    if not self.cache[key] then
+        -- Anillo FIFO sin huecos: #tabla no es fiable al borrar por delante.
+        local head = self.cache_head
+        local old = self.cache_keys[head]
+        if old then self.cache[old] = nil end
+        self.cache_keys[head] = key
+        self.cache_head = head == self.cache_size and 1 or head + 1
     end
     self.cache[key] = { words, chars }
-    table.insert(self.cache_keys, key)
-    while (#self.cache_keys - self.cache_head + 1) > self.cache_size do
-        local old = self.cache_keys[self.cache_head]
-        self.cache_keys[self.cache_head] = nil
-        self.cache_head = self.cache_head + 1
-        self.cache[old] = nil
-    end
-    -- Compactar la cola FIFO de vez en cuando para que no crezca el indice.
-    if self.cache_head > 1024 then
-        local keys = {}
-        for i = self.cache_head, #self.cache_keys do keys[#keys + 1] = self.cache_keys[i] end
-        self.cache_keys, self.cache_head = keys, 1
-    end
 end
 
 function ReadingLog:drain()
     local rows = self.closed
     self.closed = {}
+    self.unresolved_from = 1
     return rows
 end
 

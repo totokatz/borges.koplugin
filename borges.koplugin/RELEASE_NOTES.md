@@ -8,6 +8,20 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.15.2
+
+- Biblioteca queda para descargar libros y elegir la carpeta. Para instalar Home o Funes, entrá en Plugins y actualizaciones.
+- En Lectura y subrayados podés retomar un libro, consultar cuánto te falta y ajustar los subrayados. En Ayuda hay una guía rápida sin conexión.
+- Revisá lo pendiente en Sincronización y Wi-Fi. Si activaste la opción de ahorro, Borges espera a que terminen los envíos y las consultas de posición antes de apagar el Wi-Fi que encendió.
+- Menos escrituras durante la lectura y al entrar en reposo. Si no hay espacio para recibir más cambios, se conservan los pendientes.
+- Si se interrumpe la instalación, al recuperar la copia se vuelve a abrir la versión correcta.
+
+- Library now contains book downloads and the download folder. Find Home and Funes in Plugins and updates.
+- Use Reading and highlights to resume a book, check time left or adjust highlights. Help includes an offline quick guide.
+- Check unsent changes in Sync and Wi-Fi. With power saving enabled, Borges waits for transfers and reading position prompts before turning off Wi-Fi it switched on.
+- Borges writes less during reading and at sleep. It keeps pending changes if the inbox fills up.
+- After an interrupted installation, Borges reopens the restored version on the first start.
+
 ## 2026.12.08.1
 
 - New: Borges > Library > Install Borges Home. Borges Home is a home screen for KOReader with the book you are reading, today's pages and minutes, your reading diary and the battery. It is its own plugin and works offline, from the book files and KOReader's reading statistics. Borges downloads it from your server, checks every file and asks you to restart KOReader.

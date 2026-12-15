@@ -20,8 +20,18 @@ function Background.request(work, opts)
     return coroutine.yield(work, opts)
 end
 
-function Background.yieldToUI()
-    if Background.current() then coroutine.yield(false) end
+function Background.yieldToUI(batch)
+    local runner = Background.current()
+    if not runner then return end
+    -- Reproducir eventos baratos de a pocos, sin dormir 50 ms por cada
+    -- uno. Si un paso ya consumió 8 ms de CPU, ceder antes del siguiente.
+    if batch then
+        runner.steps = runner.steps + 1
+        if runner.steps <= batch and os.clock() - runner.started_cpu < 0.008 then return end
+    end
+    coroutine.yield(false)
+    -- El evento que hizo ceder continúa en el primer lugar del turno nuevo.
+    if batch then runner.steps = 1 end
 end
 
 function Background:new(options)
@@ -43,6 +53,7 @@ end
 function Background:_finish(ok, err)
     if self.thread then running[self.thread] = nil end
     self.thread = nil
+    self.resume_task, self.valid = nil, nil
     local done = self.done
     self.done = nil
     if done then done(ok, err) end
@@ -74,6 +85,7 @@ function Background:_resume(...)
     if self.cancelled or (self.valid and not self.valid()) then
         return self:_finish(false, failure("background_cancelled"))
     end
+    self.started_cpu, self.steps = os.clock(), 0
     local ok, work, opts = coroutine.resume(self.thread, ...)
     if not ok then return self:_finish(false, failure("background_sync_failed")) end
     if coroutine.status(self.thread) == "dead" then return self:_finish(true) end
@@ -97,7 +109,10 @@ function Background:_readAvailable(fd)
     -- child to exit: a reply larger than the pipe buffer would deadlock it.
     local ffi = require("ffi")
     size = math.min(size, 32768)
-    local buffer = ffi.new("char[?]", size)
+    if not self.buffer or self.buffer_size < size then
+        self.buffer, self.buffer_size = ffi.new("char[?]", size), size
+    end
+    local buffer = self.buffer
     local count = tonumber(ffi.C.read(fd, buffer, size))
     if count < 0 then error("background_pipe_read_failed") end
     return ffi.string(buffer, count)
@@ -134,11 +149,14 @@ function Background:_startRequest(work, timeout)
         if self.now() >= deadline then transport_error = failure("connection_failed") end
         if transport_error or self.cancelled then self.util.terminateSubProcess(pid) end
         if not self.util.isSubProcessDone(pid) then
-            self.ui:scheduleIn(0.1, poll)
+            -- Un pipe lleno puede bloquear al escritor. Si fluyen bytes,
+            -- darle lugar enseguida sin acelerar el sondeo de red en espera.
+            self.ui:scheduleIn(ok and part and #part > 0 and 0.01 or 0.1, poll)
             return
         end
         -- With the writer gone this read is non-blocking and closes the fd.
         local tail = self.util.readAllFromFD(fd)
+        self.buffer, self.buffer_size = nil, nil
         self.pid = nil
         if self.cancelled then return self:_finish(false, failure("background_cancelled")) end
         if transport_error then return self:_resume(nil, transport_error) end

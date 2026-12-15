@@ -9,11 +9,19 @@ local nullable = { documentId = true, document_id = true, ["local"] = true,
 
 function Storage.pack(value)
     local nulls, containers, active = {}, {}, {}
-    local function copy(item, path, depth)
+    -- Una pila para todo el recorrido. Sólo quedan rutas en el archivo
+    -- cuando hay un null o un contenedor con tipo JSON explícito.
+    local path = {}
+    local function snapshot(depth)
+        local saved = {}
+        for i = 1, depth do saved[i] = path[i] end
+        return saved
+    end
+    local function copy(item, depth)
         -- Reserve one level for the storage envelope's data field.
         assert(depth < 127, "Queue state nesting limit exceeded")
         if json.null ~= nil and item == json.null then
-            nulls[#nulls + 1] = path
+            nulls[#nulls + 1] = snapshot(depth)
             return false -- path metadata distinguishes null from false, absent and {}.
         end
         local kind = type(item)
@@ -23,16 +31,14 @@ function Storage.pack(value)
             local mt = getmetatable(item)
             if mt and mt.__jsontype then
                 assert(mt.__jsontype == "array" or mt.__jsontype == "object", "Invalid JSON container")
-                containers[#containers + 1] = { path = path, kind = mt.__jsontype }
+                containers[#containers + 1] = { path = snapshot(depth), kind = mt.__jsontype }
             end
             local result = {}
             for key, child in pairs(item) do
                 assert(type(key) == "string" or (type(key) == "number" and key == key
                     and math.abs(key) < math.huge), "Unsupported queue key")
-                local child_path = {}
-                for i, part in ipairs(path) do child_path[i] = part end
-                child_path[#child_path + 1] = key
-                result[key] = copy(child, child_path, depth + 1)
+                path[depth + 1] = key
+                result[key] = copy(child, depth + 1)
             end
             active[item] = nil
             return result
@@ -42,7 +48,7 @@ function Storage.pack(value)
             "Unsupported queue value: " .. kind)
         return item
     end
-    local data = copy(value, {}, 0)
+    local data = copy(value, 0)
     return { format = FORMAT, data = data, nulls = nulls, containers = containers }
 end
 
@@ -79,6 +85,11 @@ end
 
 -- Only the literal grammar emitted by KOReader dump. No load/loadstring/dofile,
 -- expressions, calls, identifiers, bytecode or global environment are accepted.
+local escapes = { a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t",
+    v = "\v", ["\\"] = "\\", ['"'] = '"', ["'"] = "'", ["\n"] = "\n" }
+local special = { ['"'] = '["\\\r\n]', ["'"] = "['\\\r\n]" }
+local literals = { "true", "false", "nil" }
+
 function Storage.parse(source)
     assert(type(source) == "string" and #source <= MAX_FILE_BYTES, "Queue file too large")
     local pos, repairs = 1, 0
@@ -93,35 +104,42 @@ function Storage.parse(source)
     end
     local function take(token)
         skip()
-        assert(source:sub(pos, pos + #token - 1) == token, "Invalid queue literal at byte " .. pos)
+        if source:sub(pos, pos + #token - 1) ~= token then
+            error("Invalid queue literal at byte " .. pos)
+        end
         pos = pos + #token
     end
     local function quoted()
-        local quote, parts = source:sub(pos, pos), {}
+        local quote, parts = source:sub(pos, pos)
         pos = pos + 1
         while pos <= #source do
-            local char = source:sub(pos, pos)
+            -- El caso común (sin escapes) sólo necesita un corte de la cadena.
+            local stop = source:find(special[quote], pos)
+            assert(stop, "Unterminated queue string")
+            local run = source:sub(pos, stop - 1)
+            local char = source:sub(stop, stop)
+            pos = stop + 1
+            if char == quote then
+                if not parts then return run end
+                parts[#parts + 1] = run
+                return table.concat(parts)
+            end
+            assert(char == "\\", "Unescaped newline")
+            parts = parts or {}
+            parts[#parts + 1] = run
+            char = source:sub(pos, pos)
             pos = pos + 1
-            if char == quote then return table.concat(parts) end
-            if char == "\\" then
-                char = source:sub(pos, pos)
-                pos = pos + 1
-                local escapes = { a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t",
-                    v = "\v", ["\\"] = "\\", ['"'] = '"', ["'"] = "'", ["\n"] = "\n" }
-                if char:match("%d") then
-                    local digits = char .. (source:match("^%d?%d?", pos) or "")
-                    pos = pos + #digits - 1
-                    assert(tonumber(digits) <= 255, "Invalid byte escape")
-                    char = string.char(tonumber(digits))
-                elseif char == "\r" then
-                    if source:sub(pos, pos) == "\n" then pos = pos + 1 end
-                    char = "\n"
-                else
-                    assert(escapes[char], "Invalid string escape")
-                    char = escapes[char]
-                end
+            if char:match("%d") then
+                local digits = char .. (source:match("^%d?%d?", pos) or "")
+                pos = pos + #digits - 1
+                assert(tonumber(digits) <= 255, "Invalid byte escape")
+                char = string.char(tonumber(digits))
+            elseif char == "\r" then
+                if source:sub(pos, pos) == "\n" then pos = pos + 1 end
+                char = "\n"
             else
-                assert(char ~= "\n" and char ~= "\r", "Unescaped newline")
+                assert(escapes[char], "Invalid string escape")
+                char = escapes[char]
             end
             parts[#parts + 1] = char
         end
@@ -159,7 +177,7 @@ function Storage.parse(source)
             pos = pos + 1
             return result
         end
-        for _, word in ipairs({ "true", "false", "nil" }) do
+        for _, word in ipairs(literals) do
             if source:sub(pos, pos + #word - 1) == word then
                 pos = pos + #word
                 if word == "true" then return true end
@@ -169,7 +187,7 @@ function Storage.parse(source)
         end
         local number = source:match("^[+-]?%d+%.?%d*[eE][+-]?%d+", pos)
             or source:match("^[+-]?%d+%.?%d*", pos)
-        assert(number, "Unsupported queue literal at byte " .. pos)
+        if not number then error("Unsupported queue literal at byte " .. pos) end
         pos = pos + #number
         local parsed = tonumber(number)
         assert(parsed and math.abs(parsed) < math.huge, "Invalid queue number")
@@ -202,8 +220,10 @@ end
 local function preserve(path, content)
     if not content then return end
     local backup, index = path .. ".pre-null-repair", 0
-    while read(backup) do
-        if read(backup) == content then return end
+    while true do
+        local existing = read(backup)
+        if not existing then break end
+        if existing == content then return end
         index = index + 1
         backup = path .. ".pre-null-repair." .. index
     end
@@ -221,8 +241,8 @@ end
 
 function Storage.open(path)
     local LuaSettings = require("luasettings")
-    local primary, previous = read(path), read(path .. ".old")
-    local raw = primary or previous
+    local primary = read(path)
+    local raw = primary or read(path .. ".old")
     local data, repairs, format = {}, 0, nil
     if raw then
         local parsed
@@ -235,6 +255,8 @@ function Storage.open(path)
     end
     if raw and (repairs > 0 or format ~= FORMAT or not primary) then
         -- Preserve BOTH generations before LuaSettings can rotate either one.
+        local previous = primary and read(path .. ".old") or nil
+        if not primary then previous = raw end
         preserve(path, primary)
         preserve(path .. ".old", previous)
         if previous then

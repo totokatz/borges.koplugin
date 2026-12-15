@@ -26,7 +26,17 @@ local Updater = require("updater")
 local main_source = debug.getinfo(1, "S").source
 local boot_plugin_dir = main_source and main_source:match("^@(.+)/main%.lua$")
     or (DataStorage:getDataDir() .. "/plugins/borges.koplugin")
-Updater.recoverAtLoad(boot_plugin_dir)
+local restored_on_start = select(2, Updater.recoverAtLoad(boot_plugin_dir))
+if restored_on_start and ... ~= "borges-restored" then
+    -- El código de este archivo y sus primeros módulos pueden pertenecer a
+    -- la instalación interrumpida. Reabrir la copia recuperada una sola vez
+    -- antes de registrar acciones, temporizadores o instancias del lector.
+    local restored_main = assert(loadfile(boot_plugin_dir .. "/main.lua"))
+    package.loaded["updater"] = nil
+    package.loaded["i18n"] = nil
+    package.loaded["l10n/es"] = nil
+    return restored_main("borges-restored")
+end
 
 local DropboxApi = require("dropboxapi")
 local HighlightParser = require("highlightparser")
@@ -163,9 +173,10 @@ local CONNECTED_SYNC_RETRY_DELAYS = { 0.5, 1, 1.5, 2, 3, 5, 7 }
 -- sincronizar ni con la pregunta de posición: llega después, o no llega.
 local PLUGIN_UPDATE_CHECK_DELAY = 30
 -- Wi-Fi solo para sincronizar (ver la seccion del mismo nombre mas abajo).
--- Segundos entre conectar y apagar: alcanza para la consulta, el envio de lo
--- pendiente y la pregunta diaria por una version nueva.
+-- Respaldo si el envío no termina normalmente. Al despertar, una vez
+-- completado el envío, alcanza con el margen corto de WIFI_OFF_GRACE.
 local WIFI_OFF_DELAY = 40
+local WIFI_OFF_GRACE = 3
 local WIFI_OFF_RETRY = 15
 local WIFI_OFF_MAX_TRIES = 8
 -- Segundos que KOReader espera antes de dormir mientras el plugin conecta y
@@ -328,7 +339,10 @@ function HighlightsDeToto:init()
     -- ultima lectura. Lo que esta misma sesion ya consulto no: es lo que deja
     -- subir la posicion final al cerrar el libro.
     if restored then self.queue:holdPendingProgress() end
-    self.diagnostics = Diagnostics:new(DataStorage:getSettingsDir())
+    -- Las dos pantallas escriben el mismo archivo. Compartir la instancia
+    -- evita que el explorador restaure diagnósticos ya enviados por el libro.
+    if restored or not Shared.diagnostics then Shared.diagnostics = Diagnostics:new(settings_dir) end
+    self.diagnostics = Shared.diagnostics
     -- Una cola anterior a C06 no tiene dueño anotado, pero sí lo tiene de
     -- hecho: la cuenta con la que este lector ya está vinculado. Anotarlo acá
     -- es lo que hace que el próximo login con otra cuenta se detecte como
@@ -356,6 +370,7 @@ function HighlightsDeToto:init()
     -- Periodic push task for debounced progress only. Queue drains may send
     -- larger payloads, so they are intentionally kept out of page-turn timers.
     self.periodic_push_task = function()
+        self._progress_waiting = nil
         self:_runBackgroundSync("progress", function() self:pushProgress(false) end)
     end
 
@@ -382,20 +397,24 @@ function HighlightsDeToto:init()
     -- Only schedule highlights auto-sync timer if applicable
     if self.auto_sync and self:isWebConfigured()
         and (os.time() - self.last_web_sync) >= AUTO_SYNC_INTERVAL then
-        UIManager:scheduleIn(5, function()
+        self._library_task = function()
+            self._library_task = nil
             self:autoSyncCheck()
-        end)
+        end
+        UIManager:scheduleIn(5, self._library_task)
     end
 
     -- Rotar el token antes de que venza. Va después del arranque para no
     -- competir con la primera pantalla, y sólo si ya hay sesión.
-    if self:isConnected() then
-        UIManager:scheduleIn(20, function()
-            if not NetworkMgr:isConnected() then return end
+    if self:isConnected() and SettingsMigration.needsRenewal(self:_credentialSnapshot(), os.time() + 20) then
+        self._renew_task = function()
+            self._renew_task = nil
+            if self._closed or not NetworkMgr:isConnected() then return end
             self:_runBackgroundSync("credentialRenewal", function()
                 self:_renewCredentialIfDue()
             end)
-        end)
+        end
+        UIManager:scheduleIn(20, self._renew_task)
     end
 
     -- Si la instancia anterior prendio el Wi-Fi para sincronizar, apagarlo le
@@ -405,11 +424,20 @@ function HighlightsDeToto:init()
     -- C23 · El arranque sólo pregunta si la red YA está prendida. Antes esto
     -- corría igual y terminaba en la pantalla de Wi-Fi de KOReader: abrir un
     -- libro no puede costar una pregunta de conexión.
-    UIManager:scheduleIn(PLUGIN_UPDATE_CHECK_DELAY, function()
+    self._startup_pending = function()
+        self._startup_pending = nil
+        if self._closed or self._background_suspended then return end
         self:_safecall("pluginUpdateAutoCheck", function()
             self:_maybeCheckPluginUpdate("startup")
         end)
-    end)
+        -- Home y Funes hacen su comprobación a los 25 s. Respetar la
+        -- ventana completa de arranque, pero no añadir otros 40 s.
+        if self._startup_sync_done then
+            self._startup_sync_done = nil
+            self:_finishOwnedWifiSync()
+        end
+    end
+    UIManager:scheduleIn(PLUGIN_UPDATE_CHECK_DELAY, self._startup_pending)
 end
 
 --- Cliente HTTP del plugin, con la lectura del estado de sesión incorporada.
@@ -566,7 +594,7 @@ function HighlightsDeToto:_applySyncV2Event(event)
         return "defer"
     end
     if event.origin_device and event.origin_device.id == self.paired_device_id then
-        if event.event_type ~= "progress.changed" then Background.yieldToUI() end
+        Background.yieldToUI(8)
         self:_recordOwnAnnotationRevision(event)
         return true
     end
@@ -592,7 +620,7 @@ function HighlightsDeToto:_applySyncV2Event(event)
         return "defer"
     end
 
-    Background.yieldToUI()
+    Background.yieldToUI(8)
 
     if event.event_type == "annotation.created"
         or event.event_type == "annotation.updated"
@@ -711,14 +739,14 @@ end
 function HighlightsDeToto:_flushSidecarIfDirty()
     self:_settleAnnotations()
     if not self._sidecar_dirty then return false end
-    self._sidecar_dirty = false
     local annotation_module = self.ui and self.ui.annotation
     if not self.ui or not self.ui.doc_settings or not annotation_module
         or type(annotation_module.annotations) ~= "table" then
         return false
     end
     self.ui.doc_settings:saveSetting("annotations", annotation_module.annotations)
-    self.ui.doc_settings:flush()
+    assert(self.ui.doc_settings:flush() ~= false, "Cannot save annotations")
+    self._sidecar_dirty = false
     self._sidecar_written = true
     return true
 end
@@ -743,10 +771,9 @@ function HighlightsDeToto:_flushSidecar()
         -- vuelve a intentar; aca lo unico que no puede fallar es el guardado.
         local assigned = 0
         pcall(function()
-            local book = self:_annotationBookDescriptor()
             for _, item in ipairs(annotation_module.annotations) do
                 if type(item) == "table" and type(item.toto_sync_id) ~= "string" then
-                    AnnotationAdapter:normalize(self.book_hash, item, book)
+                    AnnotationAdapter.ensureIdentity(self.book_hash, item)
                     assigned = assigned + 1
                 end
             end
@@ -823,18 +850,18 @@ function HighlightsDeToto:_applyInboxForCurrentBook()
     if self.queue:inboxCountForBook({ kind = "koreader_partial_md5", value = self.book_hash }) == 0 then
         return
     end
-    local pending = {}
+    local pending, applied = {}, {}
     for _, event in ipairs(self.queue:getInbox()) do
-        table.insert(pending, event)
-    end
-    for _, event in ipairs(pending) do
         local identifier = event.book_identifier
         if identifier and identifier.kind == "koreader_partial_md5"
             and identifier.value == self.book_hash then
-            local action = self:_applySyncV2Event(event)
-            if action == true then self.queue:removeInboxEvent(event.event_id, true) end
+            pending[#pending + 1] = event
         end
     end
+    for _, event in ipairs(pending) do
+        if self:_applySyncV2Event(event) == true then applied[event] = true end
+    end
+    self.queue:consumeInbox(applied)
     -- Un solo guardado para todo lo aplicado, en orden: el sidecar (lo pide la
     -- cola antes de escribir), lo sincronizado del libro, el inbox sin esos
     -- eventos y recien entonces el estado. Antes eran cuatro escrituras por
@@ -1351,11 +1378,16 @@ function HighlightsDeToto:_runBackgroundSync(label, fn)
             if next_label == "update" then self._plugin_update_check_running = false end
             next_label, item = next(pending)
         end
+        if self._wifi_off_wait == "background" then self:_scheduleWifiOff(WIFI_OFF_GRACE) end
     end, valid)
 end
 
 function HighlightsDeToto:_cancelBackgroundSync()
+    self._wifi_off_wait = nil
     self._background_epoch = (self._background_epoch or 0) + 1
+    if self._resume_backup then UIManager:unschedule(self._resume_backup); self._resume_backup = nil end
+    if self._connected_retry then UIManager:unschedule(self._connected_retry); self._connected_retry = nil end
+    if self._connected_drain then UIManager:unschedule(self._connected_drain); self._connected_drain = nil end
     self:_clearReadingHead()
     if self._reading_wifi then self._reading_wifi:close(); self._reading_wifi = nil end
     self._background_pending = {}
@@ -1381,11 +1413,20 @@ function HighlightsDeToto:onCloseWidget()
     -- F2 · una instancia cerrada no anota tramos ni causas.
     if self._nav then self._nav:close() end
     self._nav, self._attention = nil, nil
-    if Shared.live == self then Shared.live = nil end
+    if Shared.live == self then
+        Shared.live = nil
+        if self.queue then self.queue.before_flush = nil end
+    end
+    if self._startup_pending then UIManager:unschedule(self._startup_pending) end
+    if self._renew_task then UIManager:unschedule(self._renew_task) end
+    if self._library_task then UIManager:unschedule(self._library_task) end
+    if self._diagnostic_task then UIManager:unschedule(self._diagnostic_task) end
     self:_cancelBackgroundSync()
     if self.pairing then self.pairing:stopWatching() end
     if self.periodic_push_task then UIManager:unschedule(self.periodic_push_task) end
     if self.highlight_push_task then UIManager:unschedule(self.highlight_push_task) end
+    if self._wifi_off_task then UIManager:unschedule(self._wifi_off_task) end
+    if self._network_update_task then UIManager:unschedule(self._network_update_task) end
     if self._diagnostic_retry then
         UIManager:unschedule(self._diagnostic_retry)
         self._diagnostic_retry = nil
@@ -1587,7 +1628,7 @@ function HighlightsDeToto:_enqueueAnnotationDiff()
             "annotations",
             annotation_module.annotations
         )
-        self.ui.doc_settings:flush()
+        assert(self.ui.doc_settings:flush() ~= false, "Cannot save annotations")
         self._sidecar_dirty = false
     end
     self._sidecar_written = false
@@ -1832,7 +1873,8 @@ function HighlightsDeToto:_drainQueue(after_pull)
     -- More items? Schedule next drain on next UI tick
     local has_more_v2 = v2_result
         and (v2_result.has_more
-            or ((v2_result.pending or 0) > 0 and (v2_result.sent or 0) > 0))
+            or ((v2_result.pending or 0) > 0 and (v2_result.sent or 0) > 0
+                and self.queue:sendableCount() > 0))
     local has_more_legacy = result and result.sent and result.remaining > 0
     if has_more_v2 or has_more_legacy then
         UIManager:nextTick(function()
@@ -2027,6 +2069,12 @@ end
 --- Fetch remote state through the background transport, focused on this book.
 function HighlightsDeToto:_pullRemoteNow(skip_focus, reading_baseline)
     if self.device_token then
+        local function freedSpace(err)
+            if type(err) ~= "table" or err.code ~= "inbox_full" then return false end
+            local before = self.queue:inboxCount()
+            self:_safecall("applyFullInbox", function() self:_applyInboxForCurrentBook() end)
+            return self.queue:inboxCount() < before
+        end
         if not skip_focus then
             if self._reading_head and self._reading_head.ask and self.resume_flow:isVisible() then
                 return { reading_choice_pending = true }
@@ -2038,11 +2086,19 @@ function HighlightsDeToto:_pullRemoteNow(skip_focus, reading_baseline)
                 and reading_baseline.book_hash == self.book_hash and reading_baseline
                 or self:_captureReadingBaseline()
             local preview, preview_err = self.sync_v2:pull(true, self:_bookIdentifier(self.book_hash), true)
+            if not preview and freedSpace(preview_err) then
+                preview, preview_err = self.sync_v2:pull(true, self:_bookIdentifier(self.book_hash), true)
+            end
             if not preview then return nil, preview_err end
             Background.yieldToUI()
             self:_safecall("sanitizeAnnotations", function() self:_sanitizeLocalAnnotations() end)
         end
         local result, err = self.sync_v2:pullAll(4, true)
+        if not result and freedSpace(err) then
+            -- Con red también se debe poder liberar espacio al abrir un
+            -- libro pendiente. Reintentar una sola vez si se hizo lugar.
+            result, err = self.sync_v2:pullAll(4, true)
+        end
         if not result then return nil, err end
         self:_safecall("applySyncInbox", function() self:_applyInboxForCurrentBook() end)
         return result
@@ -2069,7 +2125,9 @@ function HighlightsDeToto:_retryConnectedSync(reason, options, err)
     if not delay then return false end
     local book, token, epoch = self.book_hash, self.device_token, self._background_epoch
     logger.info("Borges: remote read retry", attempt, "in", delay, "s -", reason)
-    UIManager:scheduleIn(delay, function()
+    if self._connected_retry then UIManager:unschedule(self._connected_retry) end
+    self._connected_retry = function()
+        self._connected_retry = nil
         if self.book_hash ~= book or self.device_token ~= token
             or self._background_epoch ~= epoch or self._background_suspended
             or self._reading_wifi_cancelled then return end
@@ -2078,7 +2136,8 @@ function HighlightsDeToto:_retryConnectedSync(reason, options, err)
             reading_baseline = options.reading_baseline,
             retry_attempt = attempt,
         })
-    end)
+    end
+    UIManager:scheduleIn(delay, self._connected_retry)
     return true
 end
 
@@ -2147,7 +2206,11 @@ function HighlightsDeToto:_runConnectedSync(reason, options)
                 -- viajan en el mismo envio que el resto. Antes tenian su propio
                 -- temporizador a los dos minutos, con su propio pedido, que
                 -- ademas seguia vivo en instancias ya cerradas.
-                UIManager:scheduleIn(RECONNECT_DRAIN_DELAY, function()
+                local epoch = self._background_epoch
+                if self._connected_drain then UIManager:unschedule(self._connected_drain) end
+                self._connected_drain = function()
+                    self._connected_drain = nil
+                    if self._background_epoch ~= epoch or self._background_suspended then return end
                     self:_runBackgroundSync("drain", function()
                         self:_safecall("statsBeforeDrain", function() self:syncPageStatsDelta(true) end)
                         self:_safecall("queueDrain", function() self:_drainQueue(true) end)
@@ -2156,13 +2219,23 @@ function HighlightsDeToto:_runConnectedSync(reason, options)
                         if self.book_hash and self.annotation_v2_bridged[self:_bridgeKey()] ~= true then
                             self:_safecall("historyBridge", function() self:_bridgeHistoryInBackground() end)
                         end
+                        self:_finishOwnedWifiSync()
                     end)
-                end)
+                end
+                -- La espera protege el diálogo de posición. Si el servidor
+                -- confirmó que no hay pregunta, el siguiente tick alcanza.
+                if Shared.wifi_owned and not self._startup_pending and self._reading_head
+                    and self._reading_head.ask == false and not self.resume_flow:isVisible() then
+                    UIManager:nextTick(self._connected_drain)
+                else
+                    UIManager:scheduleIn(RECONNECT_DRAIN_DELAY, self._connected_drain)
+                end
             end
         end
     end
     self._connect_sync_running = false
     self:_recordOperationOutcome('sync_pull', pull_ok, pull_err)
+    if not pull_ok then self:_finishOwnedWifiSync() end
     return pull_ok, pull_err
 end
 
@@ -2283,6 +2356,7 @@ function HighlightsDeToto:_releaseRemoteOffer()
     end
     UIManager:nextTick(function()
         self:_runBackgroundSync("inbox", function() self:_applyInboxForCurrentBook() end)
+        if self._wifi_off_wait == "offer" then self:_scheduleWifiOff(WIFI_OFF_GRACE) end
     end)
 end
 
@@ -2773,6 +2847,7 @@ function HighlightsDeToto:_connectSilently(callback, valid)
             self:showInfo(_("Could not connect to Wi-Fi. You can keep reading and sync from the menu."), 6)
         end
     end
+    quiet.observe = observe
     UIManager:scheduleIn(QUIET_CONNECT_POLL, observe)
     return true
 end
@@ -2803,6 +2878,7 @@ end
 -- plugin y no lo va a apagar.
 function HighlightsDeToto:_keepWifi()
     Shared.wifi_owned, Shared.wifi_quiet = false, nil
+    self._wifi_off_wait = nil
     if self._wifi_off_task then
         UIManager:unschedule(self._wifi_off_task)
         self._wifi_off_task = nil
@@ -2810,6 +2886,8 @@ function HighlightsDeToto:_keepWifi()
 end
 
 function HighlightsDeToto:_scheduleWifiOff(delay, tries)
+    self._wifi_off_wait = nil
+    if self._closed or self._background_suspended or Shared.live ~= self then return end
     if not Shared.wifi_owned or not self:_wifiOnlyToSyncActive() then return end
     if self._wifi_off_task then UIManager:unschedule(self._wifi_off_task) end
     self._wifi_off_task = function()
@@ -2819,32 +2897,55 @@ function HighlightsDeToto:_scheduleWifiOff(delay, tries)
     UIManager:scheduleIn(delay, self._wifi_off_task)
 end
 
+-- Respetar la ventana de arranque de los demás plugins. En los despertares
+-- siguientes ya se envió la cola o se agotaron los reintentos. Hacer el chequeo
+-- si corresponde, sin dejar la radio prendida sólo para esperar ese reloj.
+function HighlightsDeToto:_finishOwnedWifiSync()
+    if not Shared.wifi_owned or Shared.live ~= self then return end
+    if self._startup_pending then self._startup_sync_done = true; return end
+    if not self:_wifiOnlyToSyncActive() or self._closed or self._background_suspended then return end
+    if self._network_update_task then
+        UIManager:unschedule(self._network_update_task)
+        self._network_update_task()
+    end
+    self:_scheduleWifiOff(WIFI_OFF_GRACE)
+end
+
 --- Mientras algo de esto siga en curso, el Wi-Fi hace falta.
 function HighlightsDeToto:_wifiStillNeeded()
-    if self._background_sync and self._background_sync:isRunning() then return true end
+    -- Sólo las operaciones en curso o programadas. Una cola guardada para
+    -- la próxima conexión no tiene por qué mantener prendida la radio.
+    -- La pregunta y la transferencia tienen un aviso de fin. Esperarlo
+    -- evita sondear cada 15 s y perder el apagado al agotar los reintentos.
+    if self.resume_flow and self.resume_flow:isVisible() then return true, "offer" end
+    if self._background_sync and self._background_sync:isRunning() then return true, "background" end
+    if self._connected_retry or self._connected_drain then return true end
+    if self.diagnostics and self.diagnostics.sending then return true end
     if self._background_pending and next(self._background_pending) then return true end
     if self._connect_sync_running or self._plugin_update_check_running then return true end
     if self.sync_run and self.sync_run.running then return true end
     if self.pairing_state or (self._reading_wifi and self._reading_wifi.active) then return true end
-    if self.resume_flow and self.resume_flow:isVisible() then return true end
     if self._reading_head and self._reading_head.ask then return true end
-    if self.device_token and self.queue:sendableCount() > 0 then return true end
     return false
 end
 
 function HighlightsDeToto:_closeOwnedWifi(tries)
-    if self._closed or self._background_suspended then return end
+    if self._closed or self._background_suspended or Shared.live ~= self then return end
     if not Shared.wifi_owned or not self:_wifiOnlyToSyncActive() then return end
     if not NetworkMgr:isWifiOn() then
         Shared.wifi_owned = false
         return
     end
-    if self:_wifiStillNeeded() then
+    local needed, wait = self:_wifiStillNeeded()
+    if wait then
+        self._wifi_off_wait = wait
+        return
+    end
+    if needed then
         if tries < WIFI_OFF_MAX_TRIES then
             return self:_scheduleWifiOff(WIFI_OFF_RETRY, tries + 1)
         end
-        -- Algo sigue esperando (una pregunta sin responder, un envio que no
-        -- sale): por esta vez el Wi-Fi queda como esta.
+        -- Las operaciones sin aviso de fin conservan la política acotada.
         logger.info("Borges: Wi-Fi left on, sync still has work pending")
         Shared.wifi_owned = false
         return
@@ -3127,19 +3228,8 @@ function HighlightsDeToto:onCloseDocument()
     -- El estado del libro (leyendo / terminado / en pausa), si cambio.
     self:_safecall("bookStatus", function() require("bookstatus").enqueue(self) end)
     -- 4. Persist the statistics delta for the same background drain.
-    self:_safecall("statsSync", function()
-        self:syncPageStatsDelta(true)
-    end)
+    self:_saveReadingChanges("close")
 
-    -- 5. Persist the annotation delta without waiting on the network.
-    self:_safecall("highlightSync", function()
-        self:syncHighlightsDelta(true)
-    end)
-    self:_safecall("closeSave", function() self.queue:flush() end)
-
-    -- Clean up
-    -- C17 · Un diálogo que se cierra junto con el libro no puede dejar la
-    -- compuerta trabada: el próximo libro no mostraría nada.
     if self.resume_flow then self.resume_flow:clearVisible() end
     self.book_hash = nil
     self.book_key = nil
@@ -3359,28 +3449,20 @@ end
 
 --- El XPointer del tramo que siguio a `span`, si la lectura fue seguida.
 function HighlightsDeToto:_readingSequentialEnd(log, span)
-    for index, candidate in ipairs(log.closed) do
-        if candidate == span then
-            local nxt = log.closed[index + 1] or log.open
-            if nxt and span.view_mode == "page" and nxt.view_mode == "page" and span.page and nxt.page
-                and nxt.page == span.page + (span.visible_pages or 1) then
-                return nxt.xp_start
-            end
-            -- Vista continua: lo leído en una posición de reposo es lo que se
-            -- desplazó hasta la siguiente (el texto nuevo que entró), no hasta el
-            -- corte de página de crengine, que no tiene que ver con el borde de
-            -- la pantalla. Sólo hacia adelante; un salto lo frena el tope.
-            if nxt and span.view_mode == "scroll" and nxt.view_mode == "scroll" then
-                return nxt.xp_start, true
-            end
-            if not nxt and span.view_mode == "scroll" and index == #log.closed then
-                -- La última antes de dormir o cerrar: la pantalla sigue a la vista.
-                return nil, false, true
-            end
-            return nil
-        end
+    local index = span._closed_index
+    if not index or log.closed[index] ~= span then return nil end
+    local nxt = log.closed[index + 1] or log.open
+    if nxt and span.view_mode == "page" and nxt.view_mode == "page" and span.page and nxt.page
+        and nxt.page == span.page + (span.visible_pages or 1) then
+        return nxt.xp_start
     end
-    return nil
+    -- En vista continua cuenta el desplazamiento hasta la próxima pausa.
+    if nxt and span.view_mode == "scroll" and nxt.view_mode == "scroll" then
+        return nxt.xp_start, true
+    end
+    if not nxt and span.view_mode == "scroll" and index == #log.closed then
+        return nil, false, true -- todavía a la vista al dormir o cerrar
+    end
 end
 
 --- Completar fin, porcentaje, capitulo y palabras de los tramos pendientes.
@@ -3576,7 +3658,7 @@ function HighlightsDeToto:_batteryMeter()
     if not Shared.battery then
         local ok_settings, LuaSettings = pcall(require, "luasettings")
         local meter = BatteryMeter.new({
-            Device = Device, powerd = Device.powerd, NetworkMgr = NetworkMgr, os = os, io = io,
+            Device = Device, powerd = Device.powerd, NetworkMgr = NetworkMgr, os = os, io = io, time = UITime,
             settings_dir = DataStorage:getSettingsDir(),
             LuaSettings = ok_settings and LuaSettings or nil,
         })
@@ -3824,7 +3906,8 @@ local function clockDuration(seconds)
     local format = G_reader_settings and G_reader_settings.readSetting
         and G_reader_settings:readSetting("duration_format", "classic") or "classic"
     if datetime and type(datetime.secondsToClockDuration) == "function" then
-        return datetime.secondsToClockDuration(format, seconds, true)
+        local formatted = datetime.secondsToClockDuration(format, seconds, true)
+        if type(formatted) == "string" and formatted ~= "" then return formatted end
     end
     local minutes = math.floor(seconds / 60 + 0.5)
     return string.format("%d:%02d", math.floor(minutes / 60), minutes % 60)
@@ -3833,8 +3916,8 @@ HighlightsDeToto._clockDuration = clockDuration
 
 --- «3:00 left · chapter 0:02», o solo el libro si no hay capitulo. nil si
 -- todavia no hay con que estimar.
-function HighlightsDeToto:_readingTimeLeftText()
-    if not self.book_hash or self._closed or not self:isFooterTimeLeftEnabled() then return nil end
+function HighlightsDeToto:_readingTimeLeftText(on_demand)
+    if not self.book_hash or self._closed or (not on_demand and not self:isFooterTimeLeftEnabled()) then return nil end
     local wpm = self:_readingPaceWpm()
     if not wpm or wpm <= 0 then return nil end
     local page = self.ui and self.ui.getCurrentPage and self.ui:getCurrentPage() or nil
@@ -3863,18 +3946,34 @@ function HighlightsDeToto:_readingTimeLeftText()
     return T(_("%1 left"), book)
 end
 
+-- Una consulta puntual no cambia el pie de página ni registra un temporizador.
+function HighlightsDeToto:showReadingTimeLeft()
+    if not self:hasOpenBook() then return end
+    self:showInfo(self:_readingTimeLeftText(true)
+        or _("There is not enough reading history to estimate the time left yet."), 7)
+end
+
 --- El ritmo que el servidor mando en la consulta enfocada. Se guarda en los
 -- ajustes del libro: viaja con el guardado del sidecar que hace KOReader, el
 -- plugin no escribe nada por esto.
 function HighlightsDeToto:_applyReadingPace(response)
     local pace = type(response) == "table" and response.reading_pace or nil
     if type(pace) ~= "table" then return end
-    self._server_pace = { book = type(pace.book) == "table" and pace.book or nil,
-        account = type(pace.account) == "table" and pace.account or nil }
+    -- El ritmo viene en tres objetos planos. rapidjson.null es un userdata
+    -- que KOReader no puede escribir. Conservar los ceros y los false.
+    local function paceFields(fields)
+        if type(fields) ~= "table" or fields == rapidjson.null then return end
+        local clean = {}
+        for key, value in pairs(fields) do
+            if value ~= rapidjson.null then clean[key] = value end
+        end
+        return clean
+    end
+    self._server_pace = { book = paceFields(pace.book), account = paceFields(pace.account) }
     if self.ui and self.ui.doc_settings then
         self.ui.doc_settings:saveSetting("borges_reading_pace", {
             book = self._server_pace.book, account = self._server_pace.account, at = os.time(),
-            pages_at_measure = type(pace.pages_at_measure) == "table" and pace.pages_at_measure or nil,
+            pages_at_measure = paceFields(pace.pages_at_measure),
         })
     end
 end
@@ -4073,9 +4172,8 @@ function HighlightsDeToto:_chapterTimesKv(report)
             if chapter.koreader and chapter.koreader.comparable then
                 value = value .. " · ⤻ " .. format(chapter.koreader.estimate_seconds)
             end
-            local detail = self:_chapterDetailText(chapter)
             table.insert(kv, { title, value, callback = function()
-                UIManager:show(InfoMessage:new{ text = detail })
+                UIManager:show(InfoMessage:new{ text = self:_chapterDetailText(chapter) })
             end })
         else
             unread = unread + 1
@@ -4291,6 +4389,7 @@ function HighlightsDeToto:_handlePageChange(pageno)
         return
     end
     self._last_handled_page = pageno
+    self._disconnect_flush_book_hash = nil
     self._last_handled_xpointer = xpointer
     self._last_handled_page_at = now
 
@@ -4300,8 +4399,13 @@ function HighlightsDeToto:_handlePageChange(pageno)
     -- Update session page tracking
     self.session:updatePage(pageno)
 
-    -- If initial pullProgress didn't run (no WiFi at book open), try now
-    if not self.pull_done and NetworkMgr:isConnected() then
+    -- En Kobo isConnected consulta sysfs y, con la interfaz activa, getifaddrs.
+    -- NetworkListener ya registra cada cambio de radio. Sólo omitir el sondeo
+    -- si consta que está apagada. Una conexión nueva dispara su propio aviso.
+    local radio_off = NetworkMgr.getWifiState and NetworkMgr:getWifiState() == false
+        and Device:isKobo() and not NetworkMgr.pending_connection and not NetworkMgr.pending_connectivity_check
+    local connected = not radio_off and NetworkMgr:isConnected()
+    if not self.pull_done and connected then
         self.pull_done = true
         UIManager:scheduleIn(1, function()
             self:_safecall("progressSyncDeferred", function()
@@ -4315,8 +4419,10 @@ function HighlightsDeToto:_handlePageChange(pageno)
     -- lector del standby (en un lector real la pausa mediana por pagina es de
     -- 84 s: este disparaba en dos de cada tres paginas). La posicion se encola
     -- igual al guardar KOReader, al suspender y al cerrar.
-    UIManager:unschedule(self.periodic_push_task)
-    if NetworkMgr:isConnected() then
+    if self._progress_waiting then UIManager:unschedule(self.periodic_push_task) end
+    self._progress_waiting = connected
+    if connected and (not self.push_timestamp
+        or now + PROGRESS_DEBOUNCE - self.push_timestamp >= PROGRESS_COOLDOWN) then
         UIManager:scheduleIn(PROGRESS_DEBOUNCE, self.periodic_push_task)
     end
 end
@@ -4358,6 +4464,7 @@ end
 --- KOReader avisa cada vez que se crea, edita o borra una anotacion.
 function HighlightsDeToto:onAnnotationsModified()
     self._annotations_modified = true
+    self._disconnect_flush_book_hash = nil
     self:_scheduleHighlightPush()
 end
 
@@ -4417,32 +4524,18 @@ function HighlightsDeToto:onSuspend()
 
     self:_safecall("suspendFlush", function() self:_flushSidecar() end)
 
-    if upload_now then
-        -- F1 · los tramos entran antes de las estadisticas: syncPageStatsDelta guarda la
-        -- cola si encolo filas, y asi ese mismo guardado los lleva (ninguna escritura nueva).
-        -- F2 · las condiciones viajan con los tramos: solo si esta escritura los lleva.
-        local f2_spans = 0
-        if self.reading_log then self:_safecall("readingSpans", function() f2_spans = self:_enqueueReadingSpans(true) or 0 end) end
-        if self._enqueueDeviceStates and (f2_spans > 0 or self:_deviceStatesPiledUp()) then self:_safecall("deviceStates", function() self:_enqueueDeviceStates() end) end
-        self:_safecall("forceSleepStats", function() self:syncPageStatsDelta(true) end)
-        self:_safecall("forceSleepHighlights", function() self:syncHighlightsDelta(true) end)
-        self:_safecall("forceSleepSave", function() self.queue:flush() end)
-        self:_safecall("forceSleepQueueDrain", function() self:_drainQueueBlocking(true) end)
-        return
-    end
-
-    -- F1 · los tramos entran antes de las estadisticas: syncPageStatsDelta guarda la
-    -- cola si encolo filas, y asi ese mismo guardado los lleva (ninguna escritura nueva).
-    -- F2 · las condiciones viajan con los tramos: solo si esta escritura los lleva.
     local f2_spans = 0
     if self.reading_log then self:_safecall("readingSpans", function() f2_spans = self:_enqueueReadingSpans(true) or 0 end) end
     if self._enqueueDeviceStates and (f2_spans > 0 or self:_deviceStatesPiledUp()) then self:_safecall("deviceStates", function() self:_enqueueDeviceStates() end) end
-    if not flushed_before_suspend then
-        -- Enqueue stats delta and highlights for sync on next resume
-        self:_safecall("suspendStats", function() self:syncPageStatsDelta(true) end)
-        self:_safecall("suspendHighlights", function() self:syncHighlightsDelta(true) end)
+    if upload_now or not flushed_before_suspend then
+        self:_saveReadingChanges("suspend")
+    else
+        self:_safecall("suspendSave", function() self.queue:flush() end)
     end
-    self:_safecall("suspendSave", function() self.queue:flush() end)
+    if upload_now then
+        self:_safecall("forceSleepQueueDrain", function() self:_drainQueueBlocking(true) end)
+        return
+    end
     -- Con red y sin «sincronizar antes de dormir»: el mismo intercambio acotado
     -- (antes `_pushProgressOrQueue`: hasta dos intercambios y cinco consultas).
     if connected and not flushed_before_suspend then
@@ -4490,6 +4583,7 @@ function HighlightsDeToto:onResume()
                 or self.book_hash ~= book or self.device_token ~= token
                 or self._background_epoch ~= epoch then return end
             self._resume_pull_done = true
+            if self._resume_backup then UIManager:unschedule(self._resume_backup); self._resume_backup = nil end
             logger.info("Borges: resume sync triggered")
             -- Despertar es el mismo flujo: consultar entero y después subir.
             self:_runConnectedSync("resume", { force = true, reading_baseline = reading_baseline })
@@ -4502,12 +4596,12 @@ function HighlightsDeToto:onResume()
         end)
 
         -- Backup at 15s in case the connection callback didn't fire.
-        UIManager:scheduleIn(15, function()
-            if self._resume_pull_done then return end
-            if NetworkMgr:isConnected() then
-                doSync()
-            end
-        end)
+        if self._resume_backup then UIManager:unschedule(self._resume_backup) end
+        self._resume_backup = function()
+            self._resume_backup = nil
+            if not self._resume_pull_done and NetworkMgr:isConnected() then doSync() end
+        end
+        UIManager:scheduleIn(15, self._resume_backup)
     end)
 end
 
@@ -4535,6 +4629,11 @@ function HighlightsDeToto:onNetworkConnected()
     if self._batteryNote then self:_batteryNote("wifi", { wifi = true }) end
     if Shared.wifi_edge then return end
     if self._reading_wifi_cancelled then return end
+    -- Con dos pantallas superpuestas, el libro ya consulta y drena la
+    -- cola compartida. El explorador no debe competir por el mismo cursor.
+    if not self.book_hash and Shared.live and Shared.live ~= self and Shared.live.book_hash
+        and not Shared.live._closed and not self.pairing_state
+        and not (self._reading_wifi and self._reading_wifi.active) then return end
     -- Todas las instancias reciben este aviso. La conexion silenciosa la toma
     -- solo la instancia que la pidio (o cualquiera si esa ya se cerro), y solo
     -- la instancia viva decide que el Wi-Fi es de la persona: antes el
@@ -4548,6 +4647,7 @@ function HighlightsDeToto:onNetworkConnected()
     end
     local decides = Shared.live == nil or Shared.live == self or Shared.live._closed
     if quiet then
+        if quiet.observe then UIManager:unschedule(quiet.observe) end
         -- La conexion silenciosa que pidio el plugin: el Wi-Fi es suyo.
         if (self.wifi_quiet_misses or 0) > 0 then
             self.wifi_quiet_misses = 0
@@ -4560,7 +4660,7 @@ function HighlightsDeToto:onNetworkConnected()
         Shared.wifi_owned, Shared.wifi_auto_closed = false, false
     end
     if not self._reading_head then self:_beginReadingHandoff() end
-    UIManager:scheduleIn(5, function() self:_flushDiagnostics() end)
+    if self.diagnostics and #self.diagnostics.state.pending > 0 then self:_scheduleDiagnostics(5) end
     if not self:isWebConfigured() then return end
     self:_scheduleHighlightPush()
     self:_safecall("networkConnectedSync", function()
@@ -4576,11 +4676,37 @@ function HighlightsDeToto:onNetworkConnected()
     -- es lo que el lector está esperando, y la versión puede esperar treinta
     -- segundos. La política de `UpdateCheck` absorbe los rebotes de señal, así
     -- que dos eventos seguidos no son dos pedidos.
-    UIManager:scheduleIn(PLUGIN_UPDATE_CHECK_DELAY, function()
+    if self._network_update_task then UIManager:unschedule(self._network_update_task) end
+    self._network_update_task = function()
+        self._network_update_task = nil
         self:_safecall("networkConnectedUpdateCheck", function()
             self:_maybeCheckPluginUpdate("network")
         end)
-    end)
+    end
+    UIManager:scheduleIn(PLUGIN_UPDATE_CHECK_DELAY, self._network_update_task)
+end
+
+-- Al perder la conexión no dejar alarmas de 60 y 300 s en pleno reposo.
+-- Si hubo actividad durante la sincronización, guardar ahora la posición.
+-- Los subrayados siguen marcados para reconexión, suspensión o cierre.
+function HighlightsDeToto:onNetworkDisconnected()
+    if self.periodic_push_task then UIManager:unschedule(self.periodic_push_task) end
+    local progress = self._progress_waiting
+    self._progress_waiting, self._startup_sync_done = nil, nil
+    if self._diagnostic_task then UIManager:unschedule(self._diagnostic_task); self._diagnostic_task = nil end
+    if self.highlight_push_task then UIManager:unschedule(self.highlight_push_task) end
+    if self._diagnostic_retry then
+        UIManager:unschedule(self._diagnostic_retry)
+        self._diagnostic_retry = nil
+    end
+    if self._network_update_task then
+        UIManager:unschedule(self._network_update_task)
+        self._network_update_task = nil
+    end
+    if progress and self.book_hash and not self._closed and not self._background_suspended
+        and self:isWebConfigured() then
+        self:_safecall("offlineProgress", function() self:_enqueueProgressV2(false) end)
+    end
 end
 
 --- Called RIGHT BEFORE WiFi is turned off (user toggled WiFi off, auto-disable,
@@ -4635,11 +4761,8 @@ function HighlightsDeToto:onNetworkDisconnecting()
         local f2_spans = 0
         if self.reading_log then self:_safecall("readingSpans", function() f2_spans = self:_enqueueReadingSpans(true) or 0 end) end
         if self._enqueueDeviceStates and (f2_spans > 0 or self:_deviceStatesPiledUp()) then self:_safecall("deviceStates", function() self:_enqueueDeviceStates() end) end
-        self:_safecall("disconnectingStats", function() self:syncPageStatsDelta(true) end)
-        -- Solo comparar y encolar: la foto historica nunca sale al cortarse la red.
-        self:_safecall("disconnectingHighlights", function() self:syncHighlightsDelta(true) end)
-        self:_safecall("disconnectingSave", function() self.queue:flush() end)
-        self._disconnect_flush_book_hash = self.book_hash
+        local saved = self:_saveReadingChanges("disconnecting")
+        self._disconnect_flush_book_hash = saved and self.book_hash or nil
         self._disconnect_flush_at = os.time()
     end
 
@@ -5007,7 +5130,7 @@ function HighlightsDeToto:jumpToOtherDevice()
 
         if #other_devices == 0 then
             self:showInfo(T(_("No progress from other devices.\n\nOnly found: %1 (this device)"),
-                self.device_id), 5)
+                self:readerDisplayName()), 5)
             return
         end
 
@@ -5038,6 +5161,20 @@ function HighlightsDeToto:pushProgress(interactive, is_jump)
     if not interactive and not is_jump then
         local now = os.time()
         if now - self.push_timestamp < PROGRESS_COOLDOWN then
+            return
+        end
+        -- El temporizador ya corre en segundo plano. Con la cola vacía y
+        -- sin una posición retenida no hay consultas previas ni una espera
+        -- entre encolar y preparar el intento. Un solo guardado antes de HTTP.
+        if Background.current() and self.device_token and self.queue:v2Count() == 0
+            and not self.queue:isProgressHeld(self:_bookIdentifier(self.book_hash), self.book_key) then
+            local ok, result = pcall(function()
+                self:_enqueueProgressV2(false, true)
+                return self:_syncV2Now(true, 2)
+            end)
+            if not ok or not result then self.queue:flush() end
+            if not ok then error(result) end
+            if result then self.push_timestamp = os.time() end
             return
         end
     end
@@ -5555,6 +5692,27 @@ function HighlightsDeToto:syncHighlightsDelta(enqueue_only, quick, defer_exchang
     self:saveSyncState(true)
 end
 
+-- Al cerrar, desconectar o dormir, dejar que el guardado de anotaciones
+-- incluya las estadísticas. Si falla una parte se intenta guardar la otra.
+-- Nunca adelantar la marca de SQLite hasta que la cola quede en disco.
+function HighlightsDeToto:_saveReadingChanges(prefix)
+    local watermark
+    local stats = self:_safecall(prefix .. "Stats", function()
+        watermark = self:syncPageStatsDelta(true, nil, nil, true)
+    end)
+    local annotations = self:_safecall(prefix .. "Highlights", function()
+        self:syncHighlightsDelta(true)
+    end)
+    local saved = self:_safecall(prefix .. "Save", function()
+        self.queue:flush()
+        if watermark then
+            self.last_stats_enqueued_at = math.max(tonumber(self.last_stats_enqueued_at) or 0, watermark)
+            self:saveSyncState(true)
+        end
+    end)
+    return saved and annotations and stats
+end
+
 --- Force sync highlights now (for manual menu action). Same path as delta.
 function HighlightsDeToto:syncHighlightsNow()
     if not self.book_hash then return end
@@ -5612,7 +5770,7 @@ end
 --- @param force boolean el lector pidió sincronizar a mano. El interruptor de
 -- automatismo decide si el plugin trabaja solo, no si obedece una orden
 -- explícita: apagarlo no puede dejar las estadísticas fuera de la acción única.
-function HighlightsDeToto:syncPageStatsDelta(enqueue_only, quick, force)
+function HighlightsDeToto:syncPageStatsDelta(enqueue_only, quick, force, defer_save)
     if not self:isWebConfigured() then return end
     if not self.auto_sync and not force then return end  -- comparte toggle con highlights
 
@@ -5639,6 +5797,7 @@ function HighlightsDeToto:syncPageStatsDelta(enqueue_only, quick, force)
     logger.info("Borges: stats delta -", data.total_rows, "rows to sync")
 
     local chunk_count, watermark = self:_enqueueStatsV2(data)
+    if defer_save and enqueue_only then return watermark end
     -- Primero las filas a la cola (un guardado para todas las tandas) y recien
     -- despues la marca de hasta donde se leyo. La marca no fuerza una escritura
     -- de los ajustes de KOReader (24 KB): sale con el proximo guardado que haga
@@ -6103,9 +6262,22 @@ function HighlightsDeToto:isWebConfigured()
     return self:getBaseUrl() ~= "" and self:getWebAuth() ~= nil
 end
 
+function HighlightsDeToto:_scheduleDiagnostics(delay)
+    local due = os.time() + delay
+    if self._diagnostic_task and self._diagnostic_due <= due then return end
+    if self._diagnostic_task then UIManager:unschedule(self._diagnostic_task) end
+    self._diagnostic_due = due
+    self._diagnostic_task = function()
+        self._diagnostic_task = nil
+        self:_flushDiagnostics()
+    end
+    UIManager:scheduleIn(delay, self._diagnostic_task)
+end
+
 function HighlightsDeToto:_flushDiagnostics()
     pcall(function()
         if self._closed or not self.diagnostics then return end
+        if Shared.live and Shared.live.paired_device_id ~= self.paired_device_id then return end
         self.diagnostics:scope(self.paired_device_id)
         if NetworkMgr:isConnected() and self.device_token then
             local api, base_url, auth = self:getApi(), self:getBaseUrl(), self:getWebAuth()
@@ -6128,11 +6300,12 @@ end
 
 function HighlightsDeToto:_recordOperationOutcome(operation, success, err)
     pcall(function()
-        if not self.diagnostics then return end
+        if self._closed or not self.diagnostics then return end
+        if Shared.live and Shared.live.paired_device_id ~= self.paired_device_id then return end
         self.diagnostics:scope(self.paired_device_id)
         if not NetworkMgr:isConnected() then return end
         self.diagnostics:record(operation, success, err, require('plugin_version'))
-        UIManager:scheduleIn(2, function() self:_flushDiagnostics() end)
+        if #self.diagnostics.state.pending > 0 then self:_scheduleDiagnostics(2) end
     end)
 end
 
@@ -6684,18 +6857,19 @@ function HighlightsDeToto:_funesInstaller(target)
     })
 end
 
---- La entrada del menú existe mientras Funes no esté en disco, y también
---- después de instalarlo hasta reiniciar (para decir que falta reiniciar).
+-- Abrir el menú no requiere preparar un cliente de red ni leer credenciales.
+-- Solo se consulta el disco al dibujar las opciones de estos dos plugins.
 function HighlightsDeToto:hasFunesEntry()
     if self._funes_installed_version then return true end
-    return not self:_funesInstaller():isInstalled()
+    return not FunesInstall.new({ plugins_dir = self:_pluginsDir() }):isInstalled()
 end
 
 function HighlightsDeToto:getFunesEntryLabel()
     if self._funes_installed_version then
-        return _("Funes installed: restart KOReader to use it")
+        return _("Restart to use Funes")
     end
-    return _("Install Funes (who is who, without spoilers)")
+    if not self:hasFunesEntry() then return _("Funes (installed)") end
+    return _("Install Funes")
 end
 
 function HighlightsDeToto:installFunes()
@@ -6703,6 +6877,10 @@ function HighlightsDeToto:installFunes()
         local message = T(_("Funes %1 was installed.\nRestart KOReader to start using it."),
             self._funes_installed_version)
         if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 10) end
+        return
+    end
+    if not self:hasFunesEntry() then
+        self:showInfo(_("Funes is already installed. Open a book and select Funes in the KOReader menu."), 7)
         return
     end
     if not self:isWebConfigured() then
@@ -6728,17 +6906,17 @@ function HighlightsDeToto:installFunes()
     end)
 end
 
---- Borges Home, la pantalla de inicio: mismo recorrido que Funes. La entrada
---- existe mientras no esté en disco y, recién instalada, para pedir reiniciar.
+--- Borges Home sigue el mismo recorrido que Funes.
 function HighlightsDeToto:hasHomeEntry()
     if self._home_installed_version then return true end
-    return not self:_funesInstaller("borgeshome"):isInstalled()
+    return not FunesInstall.new({ target = "borgeshome", plugins_dir = self:_pluginsDir() }):isInstalled()
 end
 
 function HighlightsDeToto:getHomeEntryLabel()
     if self._home_installed_version then
-        return _("Borges Home installed: restart KOReader to use it")
+        return _("Restart to use Borges Home")
     end
+    if not self:hasHomeEntry() then return _("Borges Home (installed)") end
     return _("Install Borges Home")
 end
 
@@ -6749,9 +6927,7 @@ function HighlightsDeToto:installHome()
         if UIManager.askForRestart then UIManager:askForRestart(message) else self:showInfo(message, 10) end
         return
     end
-    -- KOReader no esconde una entrada por `show_func`: si ya esta en disco,
-    -- decirlo en vez de intentar instalar encima.
-    if self:_funesInstaller("borgeshome"):isInstalled() then
+    if not self:hasHomeEntry() then
         self:showInfo(_("Borges Home is already installed. Open it from the KOReader menu."), 6)
         return
     end
@@ -7128,7 +7304,7 @@ end
 
 --- Ayuda y datos de este lector. C23 le suma la búsqueda manual: es el lugar
 -- donde alguien mira cuando quiere saber si está al día, y no tiene por qué
--- conocer Avanzado para preguntarlo.
+-- conocer la configuración del servidor para preguntarlo.
 -- ============================================================
 -- C13 - Reportar un problema desde el lector
 --
@@ -7169,12 +7345,29 @@ function HighlightsDeToto:showSupportHelp()
     self:showInfo(table.concat(lines, "\n"), 20)
 end
 
+function HighlightsDeToto:showQuickGuide()
+    local text = table.concat({
+        _("Start in Account and reader. Link this reader with a code or sign in."),
+        _("Tap Sync now to send your changes. In Sync and Wi-Fi you can check the last sync and save a copy of unsent changes."),
+        _("Use Library to download books. Open a book and go to Reading and highlights to check time left or resume from another device."),
+        _("Use Statistics and privacy to choose what Borges records."),
+        _("Go to Plugins and updates to get Borges Home, install Funes or update Borges."),
+        _("Press and hold a setting to read its help."),
+    }, "\n\n")
+    local ok, TextViewer = pcall(require, "ui/widget/textviewer")
+    if ok and TextViewer and TextViewer.new then
+        UIManager:show(TextViewer:new{ title = _("Quick guide"), text = text, justified = false })
+    else
+        UIManager:show(InfoMessage:new{ text = text })
+    end
+end
+
 function HighlightsDeToto:showAbout()
     local lines = {
         T(_("Borges for KOReader %1"), self:getPluginVersion()),
         self:getConnectionLabel(),
         T(_("Server: %1"), self:getBaseUrl()),
-        T(_("Name of this reader: %1"), self.device_id),
+        self:getDeviceIdLabel(),
         T(_("Support code: %1"), self:getSupportCode()),
         "",
     }
@@ -7330,11 +7523,20 @@ function HighlightsDeToto:undoPositionJump()
 end
 
 -- ============================================================
--- C07 · Avanzado
+-- Cuenta, sincronización y actualizaciones
 -- ============================================================
 
+function HighlightsDeToto:readerDisplayName()
+    local name = ResumeFlow.readableName(self.device_id)
+    if name == self.paired_device_id then name = nil end
+    name = name or ResumeFlow.readableName(self.device_label) or ResumeFlow.readableName(Device.model)
+    if name == "Kobo_monza" then return "Kobo Libra Colour" end
+    if name and not name:match("^Kobo_") then return name end
+    return _("This reader")
+end
+
 function HighlightsDeToto:getDeviceIdLabel()
-    return T(_("Name of this reader: %1"), self.device_id)
+    return T(_("Name of this reader: %1"), self:readerDisplayName())
 end
 
 function HighlightsDeToto:getServerLabel()
@@ -7470,8 +7672,7 @@ end
 -- El chequeo automático corría en silencio y, si el lector no estaba mirando
 -- la pantalla en ese segundo, el aviso se perdía hasta el próximo intervalo.
 -- Ahora la versión encontrada queda anotada y se ve en el menú de siempre y en
--- Ayuda. En Avanzado queda sólo lo que es diagnóstico: buscar a mano y volver
--- atrás.
+-- Ayuda. La búsqueda manual y la vuelta atrás están en Plugins y actualizaciones.
 -- ============================================================
 
 function HighlightsDeToto:hasPendingUpdate()
@@ -7613,9 +7814,9 @@ end
 function HighlightsDeToto:configureDeviceId()
     local dialog
     dialog = InputDialog:new{
-        title = _("Device ID"),
-        description = _("Enter a unique ID for this device (e.g., 'kobo', 'kindle')."),
-        input = self.device_id,
+        title = _("Name of this reader"),
+        description = _("Choose a different name for each reader, for example My Kobo."),
+        input = self:readerDisplayName(),
         buttons = {
             {
                 {
@@ -7631,10 +7832,14 @@ function HighlightsDeToto:configureDeviceId()
                     callback = function()
                         local new_id = dialog:getInputText()
                         UIManager:close(dialog)
-                        if new_id and new_id ~= "" then
+                        if new_id and new_id ~= "" and new_id ~= self:readerDisplayName() then
+                            if not ResumeFlow.readableName(new_id) or new_id == self.paired_device_id then
+                                self:showInfo(_("Choose a name you will recognize, for example My Kobo."))
+                                return
+                            end
                             self.device_id = new_id
                             self:saveSyncState()
-                            self:showInfo(T(_("Device ID set to: %1"), new_id))
+                            self:showInfo(self:getDeviceIdLabel())
                         end
                     end,
                 },
@@ -7688,6 +7893,17 @@ function HighlightsDeToto:showLibraryDownloadDialog()
     end)
 end
 
+function HighlightsDeToto:libraryDisplayTitle(book)
+    local function title(value)
+        local name = ResumeFlow.readableName(value)
+        if name and name ~= book.id and name ~= book.document_id and name ~= book.sha256
+            and name ~= book.source_sha256 and name ~= book.koreader_partial_md5 then return name end
+    end
+    local file = type(book.original_filename) == "string" and book.original_filename:match("([^/\\]+)$")
+    return title(book.title) or title(book.display_title)
+        or (file and title((file:gsub("%.[%w]+$", "")))) or _("Untitled")
+end
+
 function HighlightsDeToto:showLibraryMenu(books, page, has_next)
     local Menu = require("ui/widget/menu")
     local Screen = Device.screen
@@ -7696,9 +7912,10 @@ function HighlightsDeToto:showLibraryMenu(books, page, has_next)
     local function buildItems()
         local items = {}
         for _i, book in ipairs(books) do
-            local label = book.title or book.original_filename or _("Untitled")
-            if book.author and book.author ~= "" then
-                label = label .. " - " .. book.author
+            local label = self:libraryDisplayTitle(book)
+            local author = ResumeFlow.readableName(book.author)
+            if author then
+                label = label .. " - " .. author
             end
             table.insert(items, {
                 text = label,
@@ -7748,7 +7965,7 @@ function HighlightsDeToto:showLibraryMenu(books, page, has_next)
 end
 
 function HighlightsDeToto:confirmLibraryBookDownload(book)
-    local lines = { book.title or book.original_filename or _("Untitled") }
+    local lines = { self:libraryDisplayTitle(book) }
     if book.author and book.author ~= "" then
         table.insert(lines, book.author)
     end
@@ -7779,7 +7996,7 @@ function HighlightsDeToto:downloadLibraryBook(book)
         url = self:getBaseUrl() .. url
     end
 
-    local progress = self:showInfoPersist(T(_("Downloading %1..."), filename))
+    local progress = self:showInfoPersist(T(_("Downloading %1..."), self:libraryDisplayTitle(book)))
     UIManager:nextTick(function()
         local ok, err = self:getApi():downloadFile(url, self:getWebAuth(), dest)
         self:_recordOperationOutcome('download', ok, err)
@@ -8005,15 +8222,14 @@ function HighlightsDeToto:exportAndUploadAll()
 
     self:ensureNetwork(function()
         local progress = self:showInfoPersist(_("Parsing highlights from all books..."))
-        local consolidated_json, total_books, total_highlights = HighlightParser:generateConsolidatedJSON()
+        local books = HighlightParser:parseAllBooks()
+        local consolidated_json, total_books, total_highlights = HighlightParser:generateConsolidatedJSON(books)
 
         if total_books == 0 then
             UIManager:close(progress)
             self:showInfo(_("No highlights found in any book."))
             return
         end
-
-        local per_book = HighlightParser:generatePerBookJSONs()
 
         UIManager:close(progress)
         progress = self:showInfoPersist(
@@ -8031,8 +8247,11 @@ function HighlightsDeToto:exportAndUploadAll()
             return
         end
 
+        consolidated_json = nil
         local upload_errors = {}
-        for _, book in ipairs(per_book) do
+        for i, source in ipairs(books) do
+            local book = HighlightParser:generateBookJSON(source)
+            books[i] = false
             local book_ok, book_err = DropboxApi:uploadFile(
                 self.dropbox_path .. "books/" .. book.filename,
                 book.json
@@ -8111,7 +8330,7 @@ function HighlightsDeToto:exportAndUploadPerBook()
 
     self:ensureNetwork(function()
         local progress = self:showInfoPersist(_("Parsing highlights from all books..."))
-        local per_book = HighlightParser:generatePerBookJSONs()
+        local per_book = HighlightParser:parseAllBooks()
 
         if #per_book == 0 then
             UIManager:close(progress)
@@ -8126,7 +8345,9 @@ function HighlightsDeToto:exportAndUploadPerBook()
 
         local upload_errors = {}
         local total_uploaded = 0
-        for _, book in ipairs(per_book) do
+        for i, source in ipairs(per_book) do
+            local book = HighlightParser:generateBookJSON(source)
+            per_book[i] = false
             local ok, err = DropboxApi:uploadFile(
                 self.dropbox_path .. "books/" .. book.filename,
                 book.json

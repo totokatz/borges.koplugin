@@ -79,7 +79,7 @@ end
 -- reemplaza a cualquier otro pendiente de la misma anotacion del mismo libro
 -- (un borrado tambien). Guardar los dos era la mitad del inbox de un lector
 -- real: 34 anotaciones, 68 eventos.
-local function inboxSlot(event)
+local function inboxSlot(books, event, create)
     local kind = type(event) == "table" and event.event_type
     if type(kind) ~= "string" or type(event.aggregate_id) ~= "string" then return nil end
     if kind:sub(1, 11) ~= "annotation." and kind:sub(1, 9) ~= "bookmark." then return nil end
@@ -88,9 +88,11 @@ local function inboxSlot(event)
     if event.directive == "annotation_conflict" then return nil end
     local metadata = event.directive_metadata
     if type(metadata) == "table" and metadata.annotation_conflict == true then return nil end
-    local identifier = event.book_identifier
-    if type(identifier) ~= "table" or not identifier.kind or not identifier.value then return nil end
-    return identifier.kind .. ":" .. identifier.value .. "|" .. event.aggregate_id
+    local key = progressKey(event.book_identifier)
+    if not key then return nil end
+    local slots = books[key]
+    if not slots and create then slots = {}; books[key] = slots end
+    return slots
 end
 
 --- Orden del servidor sin perder precision: las secuencias son enteros que
@@ -103,39 +105,66 @@ local function arrivedBefore(candidate, existing)
     return a < b
 end
 
---- Agregar al inbox dejando una sola entrada por anotacion. Devuelve cuantos
--- eventos hubo que tirar por el tope (0 casi siempre).
-local function appendInbox(inbox, event)
-    local slot = inboxSlot(event)
-    if slot then
-        for index = #inbox, 1, -1 do
-            if inboxSlot(inbox[index]) == slot then
-                if arrivedBefore(event, inbox[index]) then return 0 end
-                table.remove(inbox, index)
+-- Índices transitorios por página. Cada revisión nueva va al final.
+-- No tocar la bandeja hasta saber que entra el lote completo.
+local function mergeInbox(inbox, incoming, limit, ids)
+    local books, result = {}, inbox
+    ids = ids or {}
+    local count, changed = #inbox, false
+    -- Sólo copiar si existe riesgo de desborde. La lectura de la página
+    -- ya terminó y no se cede el control durante la compactación.
+    if limit and count + #incoming > limit then result = {} end
+    -- Indexar sólo claves solicitadas por esta página. El resto de la
+    -- bandeja se recorre una vez sin reservar dos mapas de 2.000 claves.
+    if count > 0 then
+        for _, event in ipairs(incoming) do
+            local slots = inboxSlot(books, event, true)
+            if slots then slots[event.aggregate_id] = false end
+            if event.event_id then ids[event.event_id] = true end
+        end
+        for i, event in ipairs(inbox) do
+            local slots = inboxSlot(books, event)
+            if slots and slots[event.aggregate_id] == false then slots[event.aggregate_id] = i end
+            if ids[event.event_id] == true then ids[event.event_id] = i end
+            if result ~= inbox then result[i] = event end
+        end
+    end
+    for _, event in ipairs(incoming) do
+        local index = ids[event.event_id]
+        if type(index) == "number" then
+            if event.focus_preview then
+                result[index] = event
+                changed = true
+            end
+        else
+            local slots = inboxSlot(books, event, true)
+            local previous = slots and slots[event.aggregate_id]
+            if not previous or not arrivedBefore(event, result[previous]) then
+                if previous then
+                    local old_id = result[previous].event_id
+                    if old_id then ids[old_id] = nil end
+                    result[previous] = false
+                    count = count - 1
+                end
+                local i = #result + 1
+                result[i] = event
+                count = count + 1
+                if event.event_id then ids[event.event_id] = i end
+                if slots then slots[event.aggregate_id] = i end
+                changed = true
             end
         end
     end
-    return boundedAppend(inbox, event, MAX_INBOX)
-end
-
---- Lo mismo para un inbox que ya estaba guardado con repetidos.
-local function compactInbox(events)
-    local newest, removed = {}, 0
-    for index, event in ipairs(events) do
-        local slot = inboxSlot(event)
-        if slot then
-            local previous = newest[slot]
-            if previous == nil or not arrivedBefore(event, events[previous]) then newest[slot] = index end
+    if not changed then return inbox end
+    if limit and count > math.max(limit, #inbox) then return nil end
+    if count < #result then
+        local dst = 1
+        for _, event in ipairs(result) do
+            if event then result[dst] = event; dst = dst + 1 end
         end
+        for i = #result, dst, -1 do result[i] = nil end
     end
-    for index = #events, 1, -1 do
-        local slot = inboxSlot(events[index])
-        if slot and newest[slot] ~= index then
-            table.remove(events, index)
-            removed = removed + 1
-        end
-    end
-    return removed
+    return result, true
 end
 
 local function findById(items, id)
@@ -209,6 +238,7 @@ local function fileShards(settings_dir)
         return opened[name]
     end
     return {
+        release = function(name) opened[name] = nil end,
         read = function(name)
             -- Leer no crea la carpeta: sin nada que guardar no queda rastro.
             if not opened[name] and not exists() then return nil end
@@ -337,6 +367,7 @@ function Queue:new(settings_dir, options)
         now = options.now or os.time,
         uuid = options.uuid or function() return random.uuid(true):lower() end,
         _books = {},
+        _recent_books = {},
         _dirty = { main = true, inbox = false, books = {} },
     }, self)
     instance.state = normalizeState(store:readSetting("state"))
@@ -370,9 +401,10 @@ function Queue:_inbox()
     if self:_shardIsCurrent(stored) and type(stored.events) == "table" then
         events = stored.events
     end
+    local compacted = mergeInbox({}, events)
+    if #compacted ~= #events then self._dirty.inbox = true end
+    events = compacted
     self._inbox_events = events
-    -- Sale con el proximo guardado: leer no escribe.
-    if compactInbox(events) > 0 then self._dirty.inbox = true end
     self:_reindexInbox()
     return events
 end
@@ -387,15 +419,7 @@ function Queue:_reindexInbox()
     end
 end
 
---- Tirar algo recibido nunca es silencioso: queda contado en el estado y en
--- el log, que es lo que se manda con «Reportar un problema».
-function Queue:_noteInboxOverflow(dropped)
-    if not dropped or dropped <= 0 then return end
-    self.state.inbox_dropped = (tonumber(self.state.inbox_dropped) or 0) + dropped
-    self._dirty.main = true
-    logger.warn("Borges: inbox full, dropped", dropped, "oldest pending events; total", self.state.inbox_dropped)
-end
-
+-- Contador histórico de versiones que descartaban al superar el tope.
 function Queue:inboxDroppedCount()
     return tonumber(self.state.inbox_dropped) or 0
 end
@@ -405,7 +429,28 @@ function Queue:_inboxChanged()
     self:_reindexInbox()
 end
 
+-- La cola vive durante todo el proceso. Retener sólo cuatro archivos de
+-- libro limpios (mapa decodificado, original y copia compacta). Los sucios
+-- se vuelven a considerar recién después de publicarlos con éxito.
+function Queue:_cacheBook(book_hash)
+    if not self.shards.release then return end
+    local keys = self._recent_books
+    if keys[#keys] == book_hash then return end
+    for i, key in ipairs(keys) do
+        if key == book_hash then table.remove(keys, i); break end
+    end
+    keys[#keys + 1] = book_hash
+    if #keys > 4 then
+        local old = table.remove(keys, 1)
+        if not self._dirty.books[old] then
+            self._books[old] = nil
+            self.shards.release(bookShardName(old))
+        end
+    end
+end
+
 function Queue:_book(book_hash)
+    self:_cacheBook(book_hash)
     local cached = self._books[book_hash]
     if cached ~= nil then return cached or nil end
     local stored = self.shards.read(bookShardName(book_hash))
@@ -435,12 +480,8 @@ function Queue:_adoptLegacyLayout(preserve)
     if preserve then preserve() end
 
     if type(legacy_inbox) == "table" and #legacy_inbox > 0 then
-        local events = self:_inbox()
-        for _, event in ipairs(legacy_inbox) do
-            if event.event_id == nil or not findById(events, event.event_id) then
-                self:_noteInboxOverflow(appendInbox(events, event))
-            end
-        end
+        -- Datos ya presentes en disco: migrar todo, aun por encima del tope.
+        self._inbox_events = mergeInbox(self:_inbox(), legacy_inbox)
         self:_inboxChanged()
     end
     if type(legacy_books) == "table" then
@@ -490,6 +531,7 @@ function Queue:flush(order)
                 items = items,
             })
             dirty.books[book_hash] = nil
+            self:_cacheBook(book_hash)
         end
     end
     local function inbox()
@@ -628,6 +670,7 @@ end
 
 function Queue:setLastError(err)
     if err then
+        local previous = self.state.last_error
         self.state.last_error = {
             code = err.code,
             message = err.message or tostring(err),
@@ -635,6 +678,17 @@ function Queue:setLastError(err)
             retryable = err.retryable == true,
             at = self.now(),
         }
+        -- Al despertar el DNS puede tardar unos segundos más que la radio.
+        -- Persistir el primer fallo, sin repetir el fsync de todo el outbox
+        -- para el mismo error transitorio en cada intento de esa ráfaga.
+        local current = self.state.last_error
+        if previous and current.retryable and current.code == "connection_failed"
+            and previous.code == current.code and previous.message == current.message
+            and previous.request_id == current.request_id and previous.retryable == current.retryable
+            and type(previous.at) == "number" and current.at >= previous.at and current.at - previous.at < 30
+            and not self._dirty.main and not self._dirty.inbox and not next(self._dirty.books) then
+            return
+        end
     else
         self.state.last_error = nil
     end
@@ -741,25 +795,31 @@ function Queue:prepareBatch(max_events, max_bytes, force, options)
     max_bytes = max_bytes or DEFAULT_MAX_BYTES
     local now = self.now()
     local selected, chosen = {}, {}
-    local full = false
+    local full, bytes, separator = false, 0
 
     local function consider(event)
         if full or chosen[event.client_event_id] then return end
         if #selected >= max_events then full = true; return end
         local held = event.event_type == "progress.changed" and self:isProgressHeld(event.book_identifier, event._book_key)
         if held or not (force or (tonumber(event._next_attempt_at) or 0) <= now) then return end
-        table.insert(selected, copyWireEvent(event))
-        local encoded = rapidjson.encode({
-            protocol_version = 2,
-            cursor = self.state.applied_cursor,
-            events = selected,
-        })
-        if #encoded > max_bytes then
-            table.remove(selected)
+        local wire = copyWireEvent(event)
+        -- Medir la envoltura real una vez, incluido el cliente. Después
+        -- sólo se agrega el separador y un objeto, nunca todo el prefijo.
+        if #selected == 0 then
+            bytes = #rapidjson.encode({
+                protocol_version = 2, cursor = self.state.applied_cursor,
+                events = { wire }, client = type(options) == "table" and options.client or nil,
+            })
+        else
+            separator = separator or math.max(1, #rapidjson.encode({0, 0}) - 4)
+            bytes = bytes + separator + #rapidjson.encode(wire)
+        end
+        if bytes > max_bytes then
             full = true
             return
         end
-        chosen[event.client_event_id] = true
+        selected[#selected + 1] = wire
+        chosen[event.client_event_id] = event
     end
 
     local priority = type(options) == "table" and type(options.priority) == "table" and options.priority or {}
@@ -781,9 +841,13 @@ function Queue:prepareBatch(max_events, max_bytes, force, options)
         if optional[event.event_type] then consider(event) end
     end
 
-    if #selected == 0 then return {} end
+    if #selected == 0 then
+        -- También una tanda vacía puede preceder a una consulta de red.
+        self:flush()
+        return {}
+    end
     for _, wire in ipairs(selected) do
-        local _, event = findById(self.state.outbox, wire.client_event_id)
+        local event = chosen[wire.client_event_id]
         event._attempts = (tonumber(event._attempts) or 0) + 1
         event._last_attempt_at = now
         local exponent = math.min(event._attempts - 1, 10)
@@ -1069,8 +1133,13 @@ end
 
 local function validateAcknowledgements(outbox, acknowledgements)
     local removals, rejected = {}, {}
-    for _, ack in ipairs(acknowledgements or {}) do
-        local index, event = findById(outbox, ack.client_event_id)
+    for index, ack in ipairs(acknowledgements or {}) do
+        if type(ack) ~= "table" or not ack.client_event_id then return nil, nil, "ack_id_invalid" end
+        local event = outbox[index]
+        if not event or event.client_event_id ~= ack.client_event_id then
+            local _, match = findById(outbox, ack.client_event_id)
+            event = match
+        end
         if event then
             if tostring(ack.client_sequence) ~= tostring(event.client_sequence) then
                 return nil, nil, "ack_sequence_mismatch"
@@ -1125,24 +1194,29 @@ function Queue:commitExchange(response, apply_event)
     if type(pull.focus_event) == "table" then
         local event = pull.focus_event
         event.focus_preview = true
-        local action = apply_event and apply_event(event) or "defer"
+        local action = "defer"
+        if apply_event then action = apply_event(event) end
         if action == false or action == nil then return failed() end
         if action == "defer" then table.insert(deferred, event) end
-        seen[event.event_id] = true
+        if event.event_id then seen[event.event_id] = true end
     end
     for _, event in ipairs(pull.events) do
         if not seen[event.event_id] then
-            local action = apply_event and apply_event(event) or "defer"
+            if event.event_id then seen[event.event_id] = true end
+            local action = "defer"
+            if apply_event then action = apply_event(event) end
             if action == false or action == nil then return failed() end
             if action == "defer" then table.insert(deferred, event) end
         end
     end
 
-    local kept = {}
-    for _, event in ipairs(self.state.outbox) do
-        if not removals[event.client_event_id] then table.insert(kept, event) end
+    if next(removals) then
+        local kept = {}
+        for _, event in ipairs(self.state.outbox) do
+            if not removals[event.client_event_id] then kept[#kept + 1] = event end
+        end
+        self.state.outbox = kept
     end
-    self.state.outbox = kept
     for _, item in ipairs(rejected) do
         local event = item._event
         item._event = nil
@@ -1158,15 +1232,18 @@ function Queue:commitExchange(response, apply_event)
         -- Solo aca hace falta leer el inbox: un intercambio que no deja nada
         -- en espera no toca ese archivo.
         local inbox = self:_inbox()
-        for _, event in ipairs(deferred) do
-            local index = findById(inbox, event.event_id)
-            if index and event.focus_preview then
-                inbox[index] = event
-            elseif not index then
-                self:_noteInboxOverflow(appendInbox(inbox, event))
-            end
+        local merged, changed = mergeInbox(inbox, deferred, MAX_INBOX, seen)
+        if not merged then
+            -- El servidor puede repetir esta página cuando se abra alguno
+            -- de los libros pendientes. Nunca desalojar una anotación ajena.
+            if next(removals) then self._dirty.main = true end
+            self:flush("consume")
+            return nil, "inbox_full"
         end
-        self:_inboxChanged()
+        if changed then
+            self._inbox_events = merged
+            self:_inboxChanged()
+        end
     end
     -- El estado principal (que lleva el outbox entero) se reescribe solo si
     -- algo suyo cambio. Una consulta que no trae nada ni mueve el cursor no
@@ -1211,6 +1288,20 @@ function Queue:removeInboxEvent(event_id, defer)
 end
 
 --- Cuantos eventos esperan a ESTE libro, sin leer el inbox del disco.
+-- La aplicación puede ceder el control a la UI. Quitar sólo las instancias
+-- realmente aplicadas, nunca una revisión llegada mientras tanto.
+function Queue:consumeInbox(applied)
+    if not next(applied) then return end
+    local events, dst = self:_inbox(), 1
+    for _, event in ipairs(events) do
+        if not applied[event] then events[dst] = event; dst = dst + 1 end
+    end
+    if dst <= #events then
+        for i = #events, dst, -1 do events[i] = nil end
+        self:_inboxChanged()
+    end
+end
+
 function Queue:inboxCountForBook(identifier)
     local index = self.state.inbox_index
     if type(index) ~= "table" or type(index.books) ~= "table" then
@@ -1560,6 +1651,10 @@ local function wipeAccountState(self, scope_id)
     self.state.shard_epoch = self.state.shard_epoch + 1
     self.state.inbox_index = { total = 0, books = {} }
     self._inbox_events = {}
+    if self.shards.release then
+        for key in pairs(self._books) do self.shards.release(bookShardName(key)) end
+    end
+    self._recent_books = {}
     self._books = {}
     self._dirty.books = {}
     self._dirty.inbox = false

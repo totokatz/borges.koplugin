@@ -23,9 +23,13 @@ local function stableEncode(value)
     end
     if kind ~= "table" then return string.format("%q", tostring(value)) end
 
-    local keys = {}
-    for key in pairs(value) do table.insert(keys, key) end
-    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local keys, strings = {}, true
+    for key in pairs(value) do
+        if type(key) ~= "string" then strings = false end
+        keys[#keys + 1] = key
+    end
+    if strings then table.sort(keys)
+    else table.sort(keys, function(a, b) return tostring(a) < tostring(b) end) end
     local parts = {}
     for _, key in ipairs(keys) do
         table.insert(parts, stableEncode(tostring(key)) .. ":" .. stableEncode(value[key]))
@@ -35,6 +39,7 @@ end
 
 local function normalizedText(value)
     local text = stringValue(value) or ""
+    if not text:find("\r", 1, true) then return text end
     return text:gsub("\r\n", "\n"):gsub("\r", "\n")
 end
 
@@ -165,7 +170,7 @@ local function fingerprintOf(payload, excluded, extra)
     return md5(stableEncode(fingerprint_payload))
 end
 
-function AnnotationAdapter:normalize(book_hash, item, book)
+function AnnotationAdapter.ensureIdentity(book_hash, item)
     assert(type(book_hash) == "string" and book_hash ~= "", "book_hash is required")
     assert(type(item) == "table", "annotation item is required")
     local kind = item.drawer == nil and "bookmark" or "highlight"
@@ -174,7 +179,14 @@ function AnnotationAdapter:normalize(book_hash, item, book)
         or uuidFromSeed(book_hash:lower() .. "|" .. kind .. "|" .. locatorKey(item))
     item.toto_sync_id = sync_id
     item.toto_revision = revisionValue(item.toto_revision)
+    return sync_id, kind
+end
 
+-- En la comparación normal alcanza la huella actual. La conversión de
+-- fecha local, las huellas viejas y los metadatos sólo hacen falta para
+-- migrar una huella anterior o construir un evento que va a salir.
+local function current(book_hash, item, book)
+    local sync_id, kind = AnnotationAdapter.ensureIdentity(book_hash, item)
     local payload = {
         sync_id = sync_id,
         kind = kind,
@@ -183,14 +195,12 @@ function AnnotationAdapter:normalize(book_hash, item, book)
         chapter = stringValue(item.chapter),
         page = tonumber(item.pageno or item.page) or 0,
         total_pages = tonumber(book and book.total_pages),
-        time = datetimeToEpoch(item.datetime),
         color = stringValue(item.color),
         drawer = kind == "bookmark" and "bookmark"
             or stringValue(item.drawer) or "lighten",
         xpointer = type(item.page) == "string" and item.page or nil,
         position = positionFor(item),
         base_revision = item.toto_revision,
-        book = bookPayload(book),
     }
     return {
         sync_id = sync_id,
@@ -198,9 +208,15 @@ function AnnotationAdapter:normalize(book_hash, item, book)
         payload = payload,
         fingerprint = fingerprintOf(payload, AnnotationAdapter.FINGERPRINT_EXCLUDED,
             { datetime = stringValue(item.datetime) }),
-        -- Las formulas anteriores, solo para reconocer lo ya sincronizado.
-        fingerprint_v2 = fingerprintOf(payload, RENDER_FIELDS),
     }
+end
+
+function AnnotationAdapter:normalize(book_hash, item, book)
+    local normalized = current(book_hash, item, book)
+    normalized.payload.time = datetimeToEpoch(item.datetime)
+    normalized.payload.book = bookPayload(book)
+    normalized.fingerprint_v2 = fingerprintOf(normalized.payload, RENDER_FIELDS)
+    return normalized
 end
 
 --- Dos anotaciones del mismo libro con el mismo rango derivan el mismo id.
@@ -240,7 +256,7 @@ function AnnotationAdapter:diff(book_hash, annotations, previous, book, options)
     -- que caeria sobre el subrayado del otro libro.
     local retired = {}
     local reidentify = type(options.reidentify) == "table" and options.reidentify or {}
-    if options.new_id then
+    if options.new_id and next(reidentify) then
         for _, item in ipairs(annotations) do
             if type(item) == "table" and validUuid(item.toto_sync_id)
                 and reidentify[item.toto_sync_id:lower()] then
@@ -253,6 +269,8 @@ function AnnotationAdapter:diff(book_hash, annotations, previous, book, options)
                 end
             end
         end
+    end
+    if options.new_id then
         for _, item in ipairs(annotations) do
             if type(item) == "table" and not validUuid(item.toto_sync_id) then
                 local derived = AnnotationAdapter.deriveSyncId(book_hash, item)
@@ -272,13 +290,13 @@ function AnnotationAdapter:diff(book_hash, annotations, previous, book, options)
     -- anotado dos veces en el sidecar.
     local seen = {}
     local function identify(item)
-        local normalized = self:normalize(book_hash, item, book)
+        local normalized = current(book_hash, item, book)
         local twin_fingerprint = seen[normalized.sync_id]
         if twin_fingerprint == nil then return normalized end
         -- Copia exacta de una ya vista: una sola identidad, un solo evento.
         if twin_fingerprint == normalized.fingerprint then return nil end
         item.toto_sync_id = twinSyncId(book_hash, normalized.kind, item)
-        normalized = self:normalize(book_hash, item, book)
+        normalized = current(book_hash, item, book)
         if seen[normalized.sync_id] ~= nil then return nil end
         return normalized
     end
@@ -313,10 +331,15 @@ function AnnotationAdapter:diff(book_hash, annotations, previous, book, options)
             -- Lo sincronizado con la formula anterior (que incluia la pagina)
             -- se reconoce y pasa a la nueva sin mandar nada.
             local changed = old_fingerprint ~= normalized.fingerprint
-                and (old_fingerprint == nil
-                    or (old_fingerprint ~= normalized.fingerprint_v2
-                        and old_fingerprint ~= fingerprintOf(normalized.payload, LEGACY_FIELDS)))
             if changed then
+                normalized.payload.time = datetimeToEpoch(item.datetime)
+                if old_fingerprint ~= nil then
+                    changed = old_fingerprint ~= fingerprintOf(normalized.payload, RENDER_FIELDS)
+                        and old_fingerprint ~= fingerprintOf(normalized.payload, LEGACY_FIELDS)
+                end
+            end
+            if changed then
+                normalized.payload.book = bookPayload(book)
                 local event_type
                 if normalized.kind == "bookmark" then
                     event_type = "bookmark.upserted"
@@ -392,10 +415,10 @@ local function payloadLocator(payload)
 end
 
 local function findExisting(annotations, sync_id, payload)
-    local fallback = payload and payloadLocator(payload) or nil
     for index, item in ipairs(annotations) do
         if item.toto_sync_id == sync_id then return index, item end
     end
+    local fallback = payload and payloadLocator(payload) or nil
     if fallback then
         for index, item in ipairs(annotations) do
             if locatorKey(item) == fallback
@@ -558,7 +581,7 @@ function AnnotationAdapter:applyRemote(event, annotations, options)
         table.insert(annotations, incoming)
     end
 
-    local normalized = self:normalize(
+    local normalized = current(
         options.book_hash or "",
         existing or incoming,
         options.book

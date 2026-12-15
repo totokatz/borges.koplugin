@@ -23,7 +23,7 @@ You need **KOReader already installed**, a **[Borges account](https://borges.run
 
 1. **Download** [borges.koplugin.zip](https://github.com/totokatz/borges.koplugin/releases/latest/download/borges.koplugin.zip) and unzip it on your computer. Use this link, not **Code → Download ZIP** or GitHub's **Source code** archives.
 2. **Copy** the enclosed `borges.koplugin` folder into your reader's `koreader/plugins/` directory. On Kobo this is usually `.adds/koreader/plugins/`; enable hidden files if necessary.
-3. **Safely eject your reader**, restart KOReader and open **Tools → Borges → Account**. Follow the linking instructions or sign in with your Borges credentials, then choose **Sync now**.
+3. **Safely eject your reader**, restart KOReader and open **Tools → Borges → Account and reader**. Follow the linking instructions or sign in with your Borges credentials, then choose **Sync now**.
 
 The final layout must be:
 
@@ -43,11 +43,14 @@ Do not copy the unopened ZIP or add an extra enclosing folder. The menu name is 
 
 | Menu | Purpose |
 | :--- | :--- |
-| **Account** | Link your reader, sign in or sign out. |
 | **Sync now** | Send and receive pending changes. |
-| **Library** | Download books and resume reading. |
-| **Status and help** | Check sync status and report a problem. |
-| **Advanced** | Settings and update checks. |
+| **Reading and highlights** | Resume from another device, check time left and adjust highlights. |
+| **Library** | Download books and choose a folder. |
+| **Sync and Wi-Fi** | Check status, manage automatic sync and back up unsent changes. |
+| **Statistics and privacy** | Choose what to record and whether to send error reports. |
+| **Plugins and updates** | Install Borges Home or Funes, update Borges or restore a previous version. |
+| **Account and reader** | Pair this reader, sign in, name the reader or sign out. |
+| **Help** | Read the offline quick guide, report a problem or check your version. |
 
 Borges follows KOReader's interface language: Spanish when KOReader uses Spanish, English otherwise.
 
@@ -57,7 +60,7 @@ Close KOReader. Rename the existing Borges plugin folder to `borges.koplugin` be
 
 ## Update
 
-Open **Borges → Advanced → Check for updates now**. When an update is available, an **Install version…** entry appears in the Borges menu. The updater verifies files and keeps a backup for rollback.
+Open **Borges → Plugins and updates → Check for Borges updates**. On the earlier menu, use **Advanced → Check for updates now**. Select **Update available** in the main Borges menu. The updater checks the files and keeps a backup for rollback.
 
 For a manual update, close KOReader and copy the new package's contents over the existing plugin folder. Replace plugin files but **keep your local configuration files**; they are not included in the archive. Restart KOReader afterward.
 
@@ -68,6 +71,6 @@ For a manual update, close KOReader and copy the new package's contents over the
 - **Nested folders:** there should be only one `borges.koplugin` folder, not another one inside it.
 - **Download verification:** compare the ZIP's SHA-256 with the [published checksum](https://github.com/totokatz/borges.koplugin/releases/latest/download/borges.koplugin.zip.sha256). Use `Get-FileHash .\borges.koplugin.zip -Algorithm SHA256` on Windows, `shasum -a 256 borges.koplugin.zip` on macOS or `sha256sum -c borges.koplugin.zip.sha256` on Linux.
 
-For sync issues, open **Borges → Status and help → Report a problem**. For plugin bugs or compatibility, [open an issue](https://github.com/totokatz/borges.koplugin/issues/new/choose) with your device, KOReader version and Borges version. Do not include passwords, credentials or configuration files.
+For sync issues, open **Borges → Help → Report a problem**. For plugin bugs or compatibility, [open an issue](https://github.com/totokatz/borges.koplugin/issues/new/choose) with your device, KOReader version and Borges version. Do not include passwords, credentials or configuration files.
 
 This repository contains the plugin. The web application and server are maintained separately. See the [release notes](borges.koplugin/RELEASE_NOTES.md) and [publishing guide](docs/RELEASING.md).

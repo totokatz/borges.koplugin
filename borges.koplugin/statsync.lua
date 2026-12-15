@@ -199,7 +199,7 @@ end
 -- Chunks obey both the 100-row materializer bound and a conservative byte
 -- ceiling below the protocol's 32 KiB per-event limit.
 function StatSync:getV2Chunks(page_stats, books)
-    page_stats = type(page_stats) == "table" and page_stats or {}
+    if type(page_stats) ~= "table" or #page_stats == 0 then return {} end
     books = type(books) == "table" and books or {}
     local books_by_md5 = {}
     for _, book in ipairs(books) do
@@ -210,43 +210,39 @@ function StatSync:getV2Chunks(page_stats, books)
 
     local chunks = {}
     local rows, selected_books, selected_md5 = {}, {}, {}
-    local function payload()
-        return { rows = rows, books = selected_books }
-    end
+    -- [] y {} ocupan dos bytes. Contar una sola vez el marco y cada
+    -- fila, sin serializar todas las anteriores al probar la siguiente.
+    local wrapper = #rapidjson.encode({ rows = {}, books = {} })
+    local separator = math.max(1, #rapidjson.encode({0, 0}) - 4)
+    local bytes, book_sizes = wrapper, {}
     local function flush()
         if #rows == 0 then return end
-        table.insert(chunks, payload())
+        chunks[#chunks + 1] = { rows = rows, books = selected_books }
         rows, selected_books, selected_md5 = {}, {}, {}
-        -- The SQLite connection has already closed; cancellation here cannot
-        -- strand a query. Let the activity indicator refresh between chunks.
+        bytes = wrapper
+        -- SQLite ya está cerrado, es seguro interrumpir entre lotes.
         Background.yieldToUI()
     end
 
     for _, row in ipairs(page_stats) do
         local md5 = type(row.book_md5) == "string" and row.book_md5:lower() or nil
-        local added_book = false
         local book = md5 and books_by_md5[md5] or nil
-        table.insert(rows, row)
+        if book and not book_sizes[md5] then book_sizes[md5] = #rapidjson.encode(book) end
+        local size = #rapidjson.encode(row)
+        local next_bytes = bytes + size + (#rows > 0 and separator or 0)
         if book and not selected_md5[md5] then
-            table.insert(selected_books, book)
-            selected_md5[md5] = true
-            added_book = true
+            next_bytes = next_bytes + book_sizes[md5] + (#selected_books > 0 and separator or 0)
         end
-
-        local encoded = rapidjson.encode(payload())
-        if (#rows > V2_MAX_ROWS or #encoded > V2_MAX_PAYLOAD_BYTES) and #rows > 1 then
-            table.remove(rows)
-            if added_book then
-                table.remove(selected_books)
-                selected_md5[md5] = nil
-            end
+        if #rows > 0 and (#rows >= V2_MAX_ROWS or next_bytes > V2_MAX_PAYLOAD_BYTES) then
             flush()
-            table.insert(rows, row)
-            if book then
-                table.insert(selected_books, book)
-                selected_md5[md5] = true
-            end
+            next_bytes = wrapper + size + (book and book_sizes[md5] or 0)
         end
+        rows[#rows + 1] = row
+        if book and not selected_md5[md5] then
+            selected_books[#selected_books + 1] = book
+            selected_md5[md5] = true
+        end
+        bytes = next_bytes
     end
     flush()
     return chunks

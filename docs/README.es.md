@@ -64,26 +64,28 @@ No copies el ZIP cerrado ni crees una carpeta extra alrededor. **Usá el nombre 
 
 ### 3. Conectá
 
-Expulsá el lector de forma segura, reiniciá KOReader y abrí **Herramientas → Borges → Cuenta**. Vinculá el lector siguiendo las indicaciones de pantalla o entrá con tu usuario y contraseña de Borges. Después elegí **Sincronizar ahora**.
+Expulsá el lector de forma segura, reiniciá KOReader y abrí **Herramientas → Borges → Cuenta y lector**. Vinculá el lector siguiendo las indicaciones de pantalla o entrá con tu usuario y contraseña de Borges. Después elegí **Sincronizar ahora**.
 
 Tu biblioteca está en [borges.runadev.com](https://borges.runadev.com). También podés seguir la **[guía de instalación con imágenes](https://borges.runadev.com/guia/)**.
 
-## Un menú, lo necesario
+## Dónde encontrar cada opción
 
-```text
-Borges
-├── Cuenta              Vincular el lector o entrar a tu cuenta
-├── Sincronizar ahora   Enviar y recibir los cambios pendientes
-├── Biblioteca          Descargar libros y retomar la lectura
-├── Estado y ayuda      Ver el estado y reportar un problema
-└── Avanzado            Ajustes y búsqueda de actualizaciones
-```
+| Menú | Para qué sirve |
+|---|---|
+| **Sincronizar ahora** | Enviar y recibir cambios. |
+| **Lectura y subrayados** | Seguir desde otro lector, ver cuánto falta y ajustar los subrayados. |
+| **Biblioteca** | Descargar libros y elegir la carpeta. |
+| **Sincronización y Wi-Fi** | Consultar el estado, elegir cuándo sincronizar y guardar una copia de lo pendiente. |
+| **Estadísticas y privacidad** | Elegir qué guardar de tu lectura y si querés enviar informes de error. |
+| **Plugins y actualizaciones** | Instalar Borges Home o Funes, actualizar Borges o volver a una versión anterior. |
+| **Cuenta y lector** | Vincular el lector, entrar, cambiar su nombre o cerrar sesión. |
+| **Ayuda** | Consultar la guía rápida sin conexión, reportar un problema o ver tu versión. |
 
 El idioma acompaña a KOReader: castellano si su interfaz está en castellano e inglés en los demás casos.
 
 ## Actualizar
 
-Desde el lector: **Borges → Avanzado → Buscar actualizaciones ahora**. Cuando hay una versión disponible aparece **Instalar la versión…** en el menú de Borges. El actualizador verifica los archivos y conserva una copia para volver atrás.
+Abrí **Borges → Plugins y actualizaciones → Buscar actualizaciones de Borges**. En el menú anterior, usá **Avanzado → Buscar actualizaciones ahora**. Tocá **Actualización disponible** en el menú principal. El actualizador verifica los archivos y guarda una copia para volver atrás.
 
 Para actualizar a mano, cerrá KOReader y copiá el contenido del nuevo paquete sobre la carpeta existente, reemplazando los archivos del plugin. **Conservá tus archivos locales de configuración**; el ZIP no los incluye. Reiniciá KOReader al terminar.
 
@@ -119,7 +121,7 @@ sha256sum -c borges.koplugin.zip.sha256
 
 ## Ayuda y código
 
-Para problemas de sincronización: **Borges → Estado y ayuda → Reportar un problema**. Para errores del plugin o compatibilidad, [abrí un issue](https://github.com/totokatz/borges.koplugin/issues/new/choose) con tu dispositivo, versión de KOReader y versión de Borges. No publiques contraseñas, credenciales ni archivos de configuración.
+Para problemas de sincronización: **Borges → Ayuda → Reportar un problema**. Para errores del plugin o compatibilidad, [abrí un issue](https://github.com/totokatz/borges.koplugin/issues/new/choose) con tu dispositivo, versión de KOReader y versión de Borges. No publiques contraseñas, credenciales ni archivos de configuración.
 
 Este repositorio contiene el plugin. La aplicación web y el servidor se mantienen por separado. Consultá las [notas de versión](../borges.koplugin/RELEASE_NOTES.md) y la [guía de publicación](RELEASING.md).
 

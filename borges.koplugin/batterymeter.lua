@@ -25,9 +25,10 @@ local BatteryMeter = {}
 BatteryMeter.__index = BatteryMeter
 
 BatteryMeter.SAMPLE_EVERY_S = 60
--- Un cambio de luz o de Wi-Fi en un tramo mas joven que esto no lo parte: el
--- tramo toma el estado nuevo (los pasos seguidos de la luz son UN cambio).
+-- Agrupar los pasos seguidos del control de luz. En cambio, una conexión
+-- de sincronización puede durar bastante menos de un minuto y cuenta entera.
 BatteryMeter.MIN_SPLIT_S = 60
+BatteryMeter.RECENT_LIMIT = 12
 BatteryMeter.MAX_SEGMENTS = 200
 BatteryMeter.SUMMARY_FILE = "borges_battery.lua"
 -- Ventana del resumen local: pasadas estas horas, lo viejo pesa menos.
@@ -178,6 +179,31 @@ function BatteryMeter:_capacity()
     return round(value)
 end
 
+-- Sólo en los bordes que ya miden la batería. En monza KOReader incluye
+-- el costo de preparar incluso un intento fallido en total_standby_time.
+-- BOOTTIME avanza durante el sueño del kernel y MONOTONIC se detiene.
+-- Comparar la diferencia en dos bordes también cubre la suspensión completa.
+function BatteryMeter:_sleepCounters()
+    local device, time = self.deps.Device, self.deps.time
+    if not device or device.model ~= "Kobo_monza" then return end
+    local counters = {}
+    if time and time.boottime and time.boottime_or_monotonic == time.boottime then
+        counters.sleep = num(try(function()
+            return time.to_ms(time.boottime() - time.monotonic()) / 1000
+        end))
+    end
+    local io_lib = self.deps.io or io
+    local fd = try(function() return io_lib.open("/sys/kernel/debug/suspend_stats", "r") end)
+    if fd then
+        try(function()
+            counters.ok = num((fd:read("*l") or ""):match("^success:%s*(%d+)"))
+            counters.fail = num((fd:read("*l") or ""):match("^fail:%s*(%d+)"))
+        end)
+        try(function() fd:close() end)
+    end
+    return counters
+end
+
 function BatteryMeter:_snapshot()
     local s = self:probe()
     return {
@@ -185,6 +211,7 @@ function BatteryMeter:_snapshot()
         pct = self:_capacity(),
         uah = s.charge and BatteryMeter.toMicroAmpHours(self:_readNumber(s.charge)) or nil,
         mv = s.voltage and BatteryMeter.toMilliVolts(self:_readNumber(s.voltage)) or nil,
+        pm = self:_sleepCounters(),
     }
 end
 
@@ -221,6 +248,8 @@ function BatteryMeter:_open(kind, snap)
     snap = snap or self:_snapshot()
     self.seg = {
         kind = kind, start_s = snap.at_s, pct0 = snap.pct, uah0 = snap.uah, mv0 = snap.mv,
+        standby0 = self.deps.Device and self.deps.Device.total_standby_time,
+        pm0 = snap.pm,
         pages = 0, full = 0, partial = 0, sync_ms = 0, syncs = 0, ma_sum = 0, ma_n = 0,
     }
     -- Dormido no hay luz ni red que atribuir (y `x and false or nil` da nil).
@@ -253,7 +282,7 @@ function BatteryMeter:_close(end_by, snap)
     }
     table.insert(self.done, out)
     while #self.done > BatteryMeter.MAX_SEGMENTS do table.remove(self.done, 1) end
-    self:_summarize(out)
+    self:_summarize(out, seg.standby0, seg.pm0, snap.pm)
     return out
 end
 
@@ -326,7 +355,8 @@ function BatteryMeter:note(trigger, ctx)
         local light = trigger == "frontlight" and self:_light() or seg.light
         local wifi = self.wifi
         if light == seg.light and wifi == seg.wifi then return end
-        if self:_now() - seg.start_s < BatteryMeter.MIN_SPLIT_S then
+        local age = self:_now() - seg.start_s
+        if age <= 0 or (trigger == "frontlight" and age < BatteryMeter.MIN_SPLIT_S) then
             seg.light, seg.wifi = light, wifi
             return
         end
@@ -476,10 +506,17 @@ end
 
 function BatteryMeter:_loadSummary()
     if self.summary then return self.summary end
-    local summary = { acc = emptyAcc() }
+    local summary = { acc = emptyAcc(), recent = {} }
     local path, LuaSettings = self:_summaryPath(), self.deps.LuaSettings
     if path and LuaSettings then
-        local stored = try(function() return LuaSettings:open(path):readSetting("acc") end)
+        local store = try(function() return LuaSettings:open(path) end)
+        local stored = try(function() return store:readSetting("acc") end)
+        local recent = try(function() return store:readSetting("recent") end)
+        if type(recent) == "table" then
+            for i = math.max(1, #recent - BatteryMeter.RECENT_LIMIT + 1), #recent do
+                if type(recent[i]) == "table" then table.insert(summary.recent, recent[i]) end
+            end
+        end
         if type(stored) == "table" then
             for key, bucket in pairs(summary.acc) do
                 if type(stored[key]) == "table" then
@@ -499,13 +536,44 @@ local function scale(bucket, cap)
     end
 end
 
-function BatteryMeter:_summarize(seg)
+local function delta(start, finish, field)
+    local a, b = start and start[field], finish and finish[field]
+    if a and b and b >= a then return b - a end
+end
+
+function BatteryMeter:_summarize(seg, standby0, pm0, pm1)
     if seg.pct0 == nil or seg.pct1 == nil then return end
     local d = seg.pct0 - seg.pct1
     if d < 0 then return end
     local h = (seg.end_ms - seg.start_ms) / 3600000
     if h <= 0 then return end
-    local acc = self:_loadSummary().acc
+    -- Últimos tramos para diagnosticar cortes y luces encendidas aunque la
+    -- cola ya se haya enviado. Sólo local, sin títulos, sin sondeos ni otro
+    -- archivo. KOReader ya lleva el tiempo de reposo entre páginas en memoria.
+    local summary = self:_loadSummary()
+    local acc = summary.acc
+    local standby1 = self.deps.Device and self.deps.Device.total_standby_time
+    local time = self.deps.time
+    local standby_s
+    if time and time.to_ms and num(standby0) and num(standby1) and standby1 >= standby0 then
+        standby_s = round(time.to_ms(standby1 - standby0) / 1000)
+    end
+    local seconds = round(h * 3600)
+    local suspended_s
+    if pm0 and pm1 and pm0.sleep and pm1.sleep then
+        local elapsed = round(pm1.sleep - pm0.sleep)
+        -- El reloj de pared se lee con resolución de un segundo y puede
+        -- cambiar al sincronizar la hora. No atribuir intervalos imposibles.
+        if elapsed >= 0 and elapsed <= seconds + 1 then suspended_s = math.min(elapsed, seconds) end
+    end
+    table.insert(summary.recent, {
+        kind = seg.kind, ended_at = seg.end_ms / 1000, seconds = seconds,
+        pct0 = seg.pct0, pct1 = seg.pct1, uah0 = seg.uah0, uah1 = seg.uah1,
+        wifi = seg.wifi, light = seg.light, pages = seg.pages, standby_s = standby_s,
+        suspended_s = suspended_s, pm_ok = delta(pm0, pm1, "ok"), pm_fail = delta(pm0, pm1, "fail"),
+        refreshes = seg.full + seg.partial, sync_ms = seg.sync_ms,
+    })
+    if #summary.recent > BatteryMeter.RECENT_LIMIT then table.remove(summary.recent, 1) end
     local function add(bucket, cap) bucket.d = bucket.d + d; bucket.h = bucket.h + h; scale(bucket, cap) end
     if seg.kind == "asleep" then
         add(acc.sleep, BatteryMeter.SUMMARY_SLEEP_HOURS)
@@ -578,6 +646,7 @@ function BatteryMeter:flushSummary()
             if out[key] == nil then store:delSetting(key) end
         end
         store:saveSetting("acc", self.summary.acc)
+        store:saveSetting("recent", self.summary.recent)
         store:flush()
         return true
     end) == true

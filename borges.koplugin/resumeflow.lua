@@ -476,21 +476,42 @@ function ResumeFlow.trustedTimestamp(position, format_time)
     return trim(format_time(iso))
 end
 
+-- Los clientes anteriores a veces enviaban la clave de transporte como
+-- nombre. Filtrar solo la presentación, nunca la identidad para sincronizar.
+function ResumeFlow.readableName(value)
+    local name = trim(value)
+    if not name then return nil end
+    local lower = name:lower()
+    if (#name >= 16 and lower:match("^[%x%-]+$"))
+        or lower:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-")
+        or lower:match("^sha%d+:") or lower:match("^md5:")
+        or lower:match("^koreader[_%-]partial[_%-]md5:")
+        or lower:match("^device[:_]") or lower:match("^book[:_]")
+        or lower:match("^document[:_]") or lower:match("^reader[:_]")
+        or lower:match("^uuid:") or lower:match("^urn:")
+        or lower == "unknown" then return nil end
+    return name
+end
+
 --- Nombre presentable del otro lector. Un id técnico no es un nombre: si no
 -- hay nada legible, se dice "otro dispositivo" y listo.
 function ResumeFlow.sourceName(source)
     if type(source) == "string" then
         local name = trim(source)
         if name == "web" or (name and name:match("^web:")) then return _("the web") end
-        if name and not name:match("^[0-9a-fA-F%-]+$") then return name end
+        if name and not name:match("^[0-9a-fA-F%-]+$") then
+            return ResumeFlow.readableName(name) or _("another device")
+        end
         return _("another device")
     end
     if type(source) ~= "table" then return _("another device") end
     if source.platform == "web" then return _("the web") end
-    local name = trim(source.name)
-    if name then return name end
-    local platform = trim(source.platform)
-    if platform then return platform end
+    local name = ResumeFlow.readableName(source.name)
+    if name and name ~= source.id then return name end
+    local alias = ResumeFlow.readableName(source.device_name) or ResumeFlow.readableName(source.display_name)
+    if alias and alias ~= source.id then return alias end
+    local platform = ResumeFlow.readableName(source.platform)
+    if platform and platform ~= source.id then return platform end
     return _("another device")
 end
 
@@ -506,7 +527,7 @@ function ResumeFlow.describe(context)
     local source_name = ResumeFlow.sourceName(context.source)
 
     local lines = {}
-    local title = trim(context.book_title)
+    local title = ResumeFlow.readableName(context.book_title)
     if title then table.insert(lines, title) end
     table.insert(lines, "")
     table.insert(lines, T(_("On this reader: %1"),

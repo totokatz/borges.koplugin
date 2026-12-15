@@ -140,11 +140,35 @@ function SyncV2:_pull(quick, focus_book, focus_only, context)
     end
 
     self:_noteServerTime(response)
+    local pull = response.pull or response
+    local check_head = focus_only and self.on_reading_head
+    local focus = check_head and pull.focus_event
+    local apply = not check_head and self.apply_event or nil
+    -- Una consulta de posición sin historial devuelve el mismo cursor. Decidir
+    -- dentro del commit evita escribir el inbox entero para agregar y quitar
+    -- enseguida una posición propia o de un libro cerrado. Si hay que preguntar,
+    -- "defer" la guarda antes de que se muestre el diálogo en el próximo tick.
+    local preview_only = type(focus) == "table" and focus.event_type == "progress.changed"
+        and self.apply_event and pull.reading_head_checked == true
+        and type(pull.events) == "table" and next(pull.events) == nil
+        and tostring(pull.cursor) == self.queue:getCursor()
+    local ready, reason
+    if preview_only then
+        apply = function(event)
+            ready, reason = self.on_reading_head(pull, reading_context)
+            if not ready then return "defer" end
+            local action = self.apply_event(event)
+            -- Una consulta anterior pudo dejar la misma sugerencia pendiente.
+            if action == true and self.queue:inboxCountForBook(event.book_identifier) > 0 then
+                self.queue:removeInboxEvent(event.event_id, true)
+            end
+            return action
+        end
+    end
     -- Sin acuses no se descarta ni un evento del outbox: `commitExchange` sólo
     -- agrega al inbox y mueve el cursor.
     response.acknowledgements = {}
-    local committed, commit_err = self.queue:commitExchange(response,
-        (not focus_only or not self.on_reading_head) and self.apply_event or nil)
+    local committed, commit_err = self.queue:commitExchange(response, apply)
     if not committed then
         local local_err = self.web_api.apiError(
             commit_err,
@@ -155,8 +179,8 @@ function SyncV2:_pull(quick, focus_book, focus_only, context)
         self.queue:setLastError(local_err)
         return nil, local_err
     end
-    if focus_only and self.on_reading_head then
-        local ready, reason = self.on_reading_head(response.pull or response, reading_context)
+    if check_head then
+        if not preview_only then ready, reason = self.on_reading_head(pull, reading_context) end
         if not ready then
             local head_err = self.web_api.apiError(reason or "reading_head_invalid",
                 "Could not confirm the last reading. Local progress remains saved.", nil, true)
@@ -165,14 +189,10 @@ function SyncV2:_pull(quick, focus_book, focus_only, context)
         end
     end
 
-    if focus_only and self.on_reading_head then
-        local event = (response.pull or response).focus_event
-        if type(event) == "table" and self.apply_event then
-            local action = self.apply_event(event)
-            if action == true then self.queue:removeInboxEvent(event.event_id, true) end
-            -- Lo que `apply_event` dejo pendiente sale aca, en un guardado.
-            self.queue:flush("consume")
-        end
+    if not preview_only and type(focus) == "table" and self.apply_event then
+        local action = self.apply_event(focus)
+        if action == true then self.queue:removeInboxEvent(focus.event_id, true) end
+        self.queue:flush("consume")
     end
     committed.sent = 0
     return committed
@@ -214,7 +234,7 @@ end
 --   deadline               epoch: ningun pedido (ni reintento) empieza despues
 function SyncV2:sync(force, quick, options)
     options = type(options) == "table" and options or {}
-    local batch_options = options.priority and { priority = options.priority } or nil
+    local batch_options = { priority = options.priority, client = resolve(self.client) or {} }
     local function prepare(force_batch)
         return self.queue:prepareBatch(options.max_events, options.max_bytes, force_batch, batch_options)
     end
@@ -226,7 +246,7 @@ function SyncV2:sync(force, quick, options)
             protocol_version = 2,
             cursor = self.queue:getCursor(),
             events = events,
-            client = resolve(self.client) or {},
+            client = batch_options.client,
         }
     else
         url = self:getBaseUrl() .. "/api/sync/v2/pull"
@@ -234,7 +254,7 @@ function SyncV2:sync(force, quick, options)
             protocol_version = 2,
             cursor = self.queue:getCursor(),
             limit = self.pull_limit,
-            client = resolve(self.client) or {},
+            client = batch_options.client,
         }
     end
 
@@ -275,7 +295,7 @@ function SyncV2:sync(force, quick, options)
                 protocol_version = 2,
                 cursor = self.queue:getCursor(),
                 limit = self.pull_limit,
-                client = resolve(self.client) or {},
+                client = batch_options.client,
             }
         else
             payload.events = events

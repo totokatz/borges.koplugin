@@ -186,6 +186,12 @@ function Updater:new(plugin, web_api, options)
     instance.journal = instance.journal_store:readSetting("state")
     local recovered, recovery_err = instance:recoverInterruptedInstall()
     if recovered then
+        -- plugin_version ya se cargó antes de recuperar la copia. Consultar el
+        -- archivo restaurado solo en este arranque excepcional.
+        instance.restored_on_start = true
+        local source = instance.filesystem.read(plugin:getPluginDir() .. "/plugin_version.lua")
+        local restored = source and source:match("return%s+[\"']([^\"']+)[\"']")
+        if restored then instance.VERSION = restored end
         logger.warn("Borges: recovered an interrupted plugin update")
     elseif recovery_err then
         logger.warn(
@@ -204,7 +210,13 @@ function Updater.recoverAtLoad(plugin_dir)
     local instance = Updater:new({
         getPluginDir = function() return plugin_dir end,
     }, {})
-    return instance.journal == nil
+    if instance.restored_on_start then
+        -- Una versión vieja de main.lua puede ignorar el segundo resultado.
+        -- También debe ver la versión recuperada al crear el próximo Updater.
+        Updater.VERSION = instance.VERSION
+        package.loaded["plugin_version"] = instance.VERSION
+    end
+    return instance.journal == nil, instance.restored_on_start
 end
 
 function Updater:getCurrentVersion()

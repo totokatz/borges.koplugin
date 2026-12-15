@@ -193,8 +193,8 @@ end
 
 --- Generate the consolidated JSON string (all books in one file).
 -- @return string JSON content, number total_books, number total_highlights
-function HighlightParser:generateConsolidatedJSON()
-    local books = self:parseAllBooks()
+function HighlightParser:generateConsolidatedJSON(books)
+    books = books or self:parseAllBooks()
     local total_highlights = 0
     for _, book in ipairs(books) do
         total_highlights = total_highlights + book.highlights_count
@@ -212,31 +212,28 @@ function HighlightParser:generateConsolidatedJSON()
     return json_str, #books, total_highlights
 end
 
---- Generate individual JSON strings for each book.
--- @return table array of {filename=string, json=string, title=string}
+-- La exportación completa usa la misma lectura para ambos formatos.
+-- Generar sólo el JSON del libro que se está por subir.
+function HighlightParser:generateBookJSON(book)
+    local data = {
+        exported_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        title = book.title,
+        author = book.author,
+        file = book.file,
+        pages = book.pages,
+        highlights_count = book.highlights_count,
+        highlights = book.highlights,
+    }
+    return {
+        filename = self:sanitizeFilename(book.title) .. ".json",
+        json = rapidjson.encode(data, { pretty = true }),
+        title = book.title,
+    }
+end
+
 function HighlightParser:generatePerBookJSONs()
-    local books = self:parseAllBooks()
     local results = {}
-
-    for _, book in ipairs(books) do
-        local data = {
-            exported_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-            title = book.title,
-            author = book.author,
-            file = book.file,
-            pages = book.pages,
-            highlights_count = book.highlights_count,
-            highlights = book.highlights,
-        }
-
-        local safe_name = self:sanitizeFilename(book.title)
-        table.insert(results, {
-            filename = safe_name .. ".json",
-            json = rapidjson.encode(data, { pretty = true }),
-            title = book.title,
-        })
-    end
-
+    for i, book in ipairs(self:parseAllBooks()) do results[i] = self:generateBookJSON(book) end
     return results
 end
 

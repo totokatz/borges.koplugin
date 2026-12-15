@@ -36,9 +36,9 @@ local PositionLocator = {
 local decode = LocatorNorm.decode
 
 -- Lista de codepoints (como cadenas) de s.
-local function chars(s)
+local function chars(s, limit)
     local list, i, len = {}, 1, #s
-    while i <= len do
+    while i <= len and (not limit or #list < limit) do
         local _, nexti = decode(s, i)
         list[#list + 1] = s:sub(i, nexti - 1)
         i = nexti
@@ -74,6 +74,17 @@ end
 local function collapseLines(s)
     if type(s) ~= "string" then return nil end
     return (s:gsub("[ \t\r\f\v]+", " "):gsub(" ?\n%s*", "\n"))
+end
+
+local function screenPrefix(s, limit)
+    -- El motor puede devolver un capítulo entero. Un carácter UTF-8 ocupa
+    -- hasta cuatro bytes. Asegurar que el último corte (o un salto de línea
+    -- incompleto) quede fuera de las dos ventanas que se van a decodificar.
+    if #s > 8 * limit then
+        local prefix = collapseLines(s:sub(1, 8 * limit)):gsub("^[ \n]+", "")
+        if #prefix > 4 * limit then return prefix end
+    end
+    return (collapseLines(s):gsub("^[ \n]+", ""))
 end
 
 local function trim(s)
@@ -139,9 +150,10 @@ function PositionLocator.screenText(ui, xp_start)
     if not xp_end then return nil end
     local screen = DocText.between(document, xp_start, xp_end)
     if type(screen) ~= "string" then return nil end
-    screen = collapseLines(screen):gsub("^[ \n]+", "")
+    screen = screenPrefix(screen, 2 * PositionLocator.WORD_CAP)
     if screen == "" then return nil end
-    local list = chars(screen)
+    -- Ambas ventanas juntas nunca usan más de dos veces WORD_CAP.
+    local list = chars(screen, 2 * PositionLocator.WORD_CAP)
     local highlight, nexti = cutForward(list, 1, PositionLocator.HIGHLIGHT_CHARS, PositionLocator.WORD_CAP)
     highlight = trim(highlight)
     if LocatorNorm.length(LocatorNorm.normalize(highlight)) < PositionLocator.MIN_TEXT then return nil end
@@ -171,7 +183,7 @@ local function cleanTitle(ui, title)
     title = trim(collapse(title))
     if title == "" then return nil end
     if #title > PositionLocator.TITLE_BYTES then
-        local list = chars(title)
+        local list = chars(title, PositionLocator.TITLE_BYTES)
         local out, bytes = {}, 0
         for _, ch in ipairs(list) do
             if bytes + #ch > PositionLocator.TITLE_BYTES then break end
