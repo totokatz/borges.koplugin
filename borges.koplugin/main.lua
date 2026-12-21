@@ -8028,8 +8028,9 @@ end
 
 function HighlightsDeToto:confirmLibraryBookDownload(book)
     local lines = { self:libraryDisplayTitle(book) }
-    if book.author and book.author ~= "" then
-        table.insert(lines, book.author)
+    local author = ResumeFlow.readableName(book.author)
+    if author then
+        table.insert(lines, author)
     end
     local size = formatBookSize(book.file_size)
     if size then

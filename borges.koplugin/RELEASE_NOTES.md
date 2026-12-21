@@ -8,6 +8,12 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.21.1
+
+- Ya podés descargar libros sin autor desde la biblioteca de Borges sin que se cierre KOReader.
+
+- You can now download books with no author listed from your Borges library without KOReader closing.
+
 ## 2026.12.15.3
 
 - Si tenés Funes, sus fichas nuevas bajan solas con la misma conexión que usa Borges: al abrir un libro, al despertar el lector y al dormirlo. No prende el Wi-Fi de más: espera a que terminen los dos y lo apaga.
