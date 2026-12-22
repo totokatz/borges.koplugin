@@ -39,11 +39,8 @@ local OWN = {
     percent_start = true, percent_end = true, toc_index = true, resolved = true,
 }
 
--- Lo que viaja por tramo, en este orden de interes.
-local WIRE = {
-    "xp_start", "xp_end", "dwell_ms", "words", "chars", "percent_start",
-    "percent_end", "page", "visible_pages", "toc_index",
-}
+-- Un campo que empieza con "_" es del plugin y no viaja.
+local UNDERSCORE = ("_"):byte()
 
 -- Topes del servidor (server/lib/readingSpanReplication.js): un valor fuera de
 -- rango haria rechazar el evento entero, asi que se recorta o se omite aca.
@@ -322,10 +319,12 @@ end
 -- (ver "Desvios del contrato" del plan: un epoch en ms no viaja bien como
 -- numero de Lua). xp_end se omite cuando el tramo siguiente empieza ahi.
 function ReadingLog.wireSpan(row, base_wall_ms, next_row)
-    local wire = {}
-    for _, key in ipairs(WIRE) do
-        if row[key] ~= nil then wire[key] = row[key] end
-    end
+    local wire = {
+        xp_start = row.xp_start, xp_end = row.xp_end, dwell_ms = row.dwell_ms,
+        words = row.words, chars = row.chars,
+        percent_start = row.percent_start, percent_end = row.percent_end,
+        page = row.page, visible_pages = row.visible_pages, toc_index = row.toc_index,
+    }
     local limits = ReadingLog.LIMITS
     if type(wire.xp_start) == "string" and #wire.xp_start > limits.max_xpointer then wire.xp_start = nil end
     if type(wire.xp_end) == "string" and #wire.xp_end > limits.max_xpointer then wire.xp_end = nil end
@@ -343,7 +342,7 @@ function ReadingLog.wireSpan(row, base_wall_ms, next_row)
         wire.xp_end = nil
     end
     for key, value in pairs(row) do
-        if type(key) == "string" and not OWN[key] and key:sub(1, 1) ~= "_" and isScalar(value) then
+        if not OWN[key] and type(key) == "string" and key:byte(1) ~= UNDERSCORE and isScalar(value) then
             wire[key] = value
         end
     end
@@ -380,14 +379,18 @@ function ReadingLog.chunk(rows, base_wall_ms, max_rows, max_bytes, encode)
         local n = #current
         local wire = ReadingLog.wireSpan(row, base, nil)
         local size = #encode(wire)
-        local prev_wire, prev_size
-        if n > 0 then
-            prev_wire = ReadingLog.wireSpan(current_rows[n], base, row)
+        -- Lo unico que cambia en el tramo anterior al saber cual le sigue es
+        -- `xp_end`, que se omite si este empieza ahi.
+        local prev_wire, prev_size, prev_end = current[n], sizes[n], nil
+        if n > 0 and prev_wire.xp_end ~= nil and current_rows[n].xp_end == row.xp_start then
+            prev_end, prev_wire.xp_end = prev_wire.xp_end, nil
             prev_size = #encode(prev_wire)
         end
         local new_total = total + size + (n > 0 and 1 or 0) - (n > 0 and (sizes[n] - prev_size) or 0)
         local too_late = ((row.started_wall_ms or base) - base) > ReadingLog.LIMITS.max_offset_ms
         if n > 0 and (n + 1 > max_rows or new_total > max_bytes or too_late) then
+            -- La tanda termina en el anterior: conserva su final.
+            if prev_end ~= nil then prev_wire.xp_end = prev_end end
             finish()
             start(row)
             wire = ReadingLog.wireSpan(row, base, nil)
@@ -401,10 +404,7 @@ function ReadingLog.chunk(rows, base_wall_ms, max_rows, max_bytes, encode)
             current = nil
             skipped = skipped + 1
         else
-            if n > 0 then
-                current[n] = prev_wire
-                sizes[n] = prev_size
-            end
+            if n > 0 then sizes[n] = prev_size end
             current[n + 1] = wire
             sizes[n + 1] = size
             current_rows[n + 1] = row

@@ -13,28 +13,36 @@ local function stringValue(value)
     return type(value) == "string" and value or nil
 end
 
+local format, sort, concat = string.format, table.sort, table.concat
+
+local function byText(a, b) return tostring(a) < tostring(b) end
+
 local function stableEncode(value)
     local kind = type(value)
+    if kind == "string" then return format("%q", value) end
     if kind == "nil" then return "null" end
     if kind == "boolean" then return value and "true" or "false" end
-    if kind == "number" then return string.format("%.17g", value) end
-    if kind == "string" then
-        return string.format("%q", value)
-    end
-    if kind ~= "table" then return string.format("%q", tostring(value)) end
+    if kind == "number" then return format("%.17g", value) end
+    if kind ~= "table" then return format("%q", tostring(value)) end
 
-    local keys, strings = {}, true
+    local keys, count, strings = {}, 0, true
     for key in pairs(value) do
         if type(key) ~= "string" then strings = false end
-        keys[#keys + 1] = key
+        count = count + 1
+        keys[count] = key
     end
-    if strings then table.sort(keys)
-    else table.sort(keys, function(a, b) return tostring(a) < tostring(b) end) end
-    local parts = {}
-    for _, key in ipairs(keys) do
-        table.insert(parts, stableEncode(tostring(key)) .. ":" .. stableEncode(value[key]))
+    if count > 1 then sort(keys, not strings and byText or nil) end
+    -- Las claves se cambian en su lugar por el par ya escrito: una tabla por
+    -- nivel y una sola concatenacion.
+    for i = 1, count do
+        local key = keys[i]
+        local child, name = value[key], strings and key or tostring(key)
+        local child_kind = type(child)
+        if child_kind == "string" then keys[i] = format("%q:%q", name, child)
+        elseif child_kind == "number" then keys[i] = format("%q:%.17g", name, child)
+        else keys[i] = format("%q:", name) .. stableEncode(child) end
     end
-    return "{" .. table.concat(parts, ",") .. "}"
+    return "{" .. concat(keys, ",") .. "}"
 end
 
 local function normalizedText(value)
@@ -170,6 +178,52 @@ local function fingerprintOf(payload, excluded, extra)
     return md5(stableEncode(fingerprint_payload))
 end
 
+-- La huella de cada anotacion del ultimo libro comparado, con lo que entro en
+-- ella. El md5 de KOReader esta escrito en Lua: rehacer el de todos los
+-- subrayados del libro era el 82-92 % de lo que calculaba el plugin al dormir y
+-- al cerrar, casi siempre para concluir que nada habia cambiado. Se reusa solo
+-- si TODOS los campos de la huella son iguales a los de la vez anterior; ante
+-- cualquier diferencia (o un campo que no se sepa comparar) se calcula.
+local remembered, remembered_book = {}, nil
+
+-- En un PDF la posicion es una tabla que KOReader puede modificar en su lugar:
+-- se compara por contenido, nunca por referencia.
+local function positionKey(value)
+    if type(value) == "table" then return "\0" .. stableEncode(value) end
+    return value
+end
+
+local function rememberedFingerprint(payload, datetime)
+    local excluded = AnnotationAdapter.FINGERPRINT_EXCLUDED
+    local position = payload.position
+    local pos0 = position and positionKey(position.pos0)
+    local pos1 = position and positionKey(position.pos1)
+    local seen = remembered[payload.sync_id]
+    if seen and seen.datetime == datetime and seen.pos0 == pos0 and seen.pos1 == pos1 then
+        local fields, count = seen.fields, 0
+        for key, value in pairs(payload) do
+            if key ~= "position" and not excluded[key] then
+                if fields[key] ~= value or type(value) == "table" then count = -1; break end
+                count = count + 1
+            end
+        end
+        if count == seen.count then return seen.fingerprint end
+    end
+    local fields, count = {}, 0
+    for key, value in pairs(payload) do
+        if key ~= "position" and not excluded[key] then
+            fields[key] = value
+            count = count + 1
+        end
+    end
+    local fingerprint = fingerprintOf(payload, excluded, { datetime = datetime })
+    remembered[payload.sync_id] = {
+        fields = fields, count = count, pos0 = pos0, pos1 = pos1,
+        datetime = datetime, fingerprint = fingerprint,
+    }
+    return fingerprint
+end
+
 function AnnotationAdapter.ensureIdentity(book_hash, item)
     assert(type(book_hash) == "string" and book_hash ~= "", "book_hash is required")
     assert(type(item) == "table", "annotation item is required")
@@ -187,6 +241,7 @@ end
 -- migrar una huella anterior o construir un evento que va a salir.
 local function current(book_hash, item, book)
     local sync_id, kind = AnnotationAdapter.ensureIdentity(book_hash, item)
+    if remembered_book ~= book_hash then remembered, remembered_book = {}, book_hash end
     local payload = {
         sync_id = sync_id,
         kind = kind,
@@ -206,8 +261,7 @@ local function current(book_hash, item, book)
         sync_id = sync_id,
         kind = kind,
         payload = payload,
-        fingerprint = fingerprintOf(payload, AnnotationAdapter.FINGERPRINT_EXCLUDED,
-            { datetime = stringValue(item.datetime) }),
+        fingerprint = rememberedFingerprint(payload, stringValue(item.datetime)),
     }
 end
 

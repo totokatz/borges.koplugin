@@ -38,13 +38,20 @@ local function baseName(file)
     return file:match("([^/\\]+)$") or file
 end
 
+-- La ultima clave se recuerda: el servidor confirma los subrayados de a uno y
+-- en una tanda son todos del mismo libro (era un md5 por cada confirmacion).
+local last_hash, last_file, last_title, last_key
+
 --- @return string|nil la clave, o nil sin hash
 function BookKey.fromParts(book_hash, file, title)
     if type(book_hash) ~= "string" or book_hash == "" then return nil end
+    if last_key and book_hash == last_hash and file == last_file and title == last_title then return last_key end
     local name = clean(baseName(file))
     local t = clean(title)
     if t == name then t = "" end
-    return book_hash:lower() .. "-" .. md5(name .. "\n" .. t):lower():sub(1, 16)
+    local key = book_hash:lower() .. "-" .. md5(name .. "\n" .. t):lower():sub(1, 16)
+    last_hash, last_file, last_title, last_key = book_hash, file, title, key
+    return key
 end
 
 --- La clave del libro abierto. Se calcula una vez por apertura, nunca al

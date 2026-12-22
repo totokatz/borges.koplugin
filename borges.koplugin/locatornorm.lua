@@ -11,6 +11,8 @@ Puro: no toca el documento ni el disco.
 local Fold = require("locatorfold")
 
 local byte, sub, char = string.byte, string.sub, string.char
+local find, gsub, lower = string.find, string.gsub, string.lower
+local SPACE = byte(" ")
 local concat = table.concat
 
 local DROP, SEPARATORS, FOLD = Fold.drop, Fold.separators, Fold.fold
@@ -65,20 +67,40 @@ function LocatorNorm.normalize(text)
     local pending = false
     local i, len = 1, #text
     while i <= len do
-        local cp, nexti = decode(text, i)
-        local piece = classify(text, i, cp, nexti)
-        if piece == true then
-            pending = true
-        elseif piece then
-            if pending and n > 0 then
+        if byte(text, i) < 0x80 then
+            -- Una corrida ASCII se resuelve entera, con la misma regla que
+            -- `classify`: letras en minuscula, numeros, y todo lo demas separa.
+            local stop = (find(text, "[\128-\255]", i) or len + 1) - 1
+            local run = gsub(lower(sub(text, i, stop)), "[^a-z0-9]+", " ")
+            if run == " " then
+                pending = true
+            else
+                local opens, closes = byte(run) == SPACE, byte(run, -1) == SPACE
+                if (pending or opens) and n > 0 then
+                    n = n + 1
+                    out[n] = " "
+                end
                 n = n + 1
-                out[n] = " "
+                out[n] = (opens or closes) and sub(run, opens and 2 or 1, closes and -2 or -1) or run
+                pending = closes
             end
-            pending = false
-            n = n + 1
-            out[n] = piece
+            i = stop + 1
+        else
+            local cp, nexti = decode(text, i)
+            local piece = classify(text, i, cp, nexti)
+            if piece == true then
+                pending = true
+            elseif piece then
+                if pending and n > 0 then
+                    n = n + 1
+                    out[n] = " "
+                end
+                pending = false
+                n = n + 1
+                out[n] = piece
+            end
+            i = nexti
         end
-        i = nexti
     end
     return concat(out)
 end
@@ -86,6 +108,7 @@ end
 -- Cantidad de codepoints (un byte invalido cuenta como uno).
 function LocatorNorm.length(s)
     if type(s) ~= "string" then return 0 end
+    if not find(s, "[\128-\255]") then return #s end
     local count, i, len = 0, 1, #s
     while i <= len do
         local _, nexti = decode(s, i)

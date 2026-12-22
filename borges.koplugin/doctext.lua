@@ -164,32 +164,48 @@ local EXTRA_PUNCT_BYTES = {
     "\226\128\157", "\226\128\152", "\226\128\153", "\194\191", "\194\161", "\194\183",
 }
 
+-- Lo que obliga a contar caracter por caracter: CJK y U+3000 (empiezan con un
+-- byte 227..233) y U+00A0. Buscar cada uno como texto fijo es un memchr; una
+-- clase de patron recorre la pantalla byte por byte.
+local SLOW_MARKS = { "\227", "\228", "\229", "\230", "\231", "\232", "\233", "\194\160" }
+
+-- Lo que prueba que un token es una palabra: una letra o un numero ASCII, o un
+-- byte que no aparece en ningun signo de EXTRA_PUNCT_BYTES (todos son 194 o 226
+-- mas bytes de continuacion). `%f[%S]` ata cada intento al comienzo de un token:
+-- sin eso, uno largo que no es palabra (una linea de guiones) costaba su largo
+-- al cuadrado.
+local WORD = "%f[%S]%S*[%w\195-\225\227-\255]%S*"
+local HIGH_TOKEN = "%f[%S]%S*[\128-\255]%S*"
+
 -- Camino rapido (el de casi toda la prosa): los patrones de Lua corren en C y
 -- una pantalla se cuenta varias veces mas rapido que caracter por caracter. Da
 -- exactamente lo mismo que _countWordsSlow; si el texto trae CJK, U+00A0 o
 -- U+3000, se usa el lento.
 function DocText.countWords(text)
     if type(text) ~= "string" or text == "" then return 0, 0 end
-    if text:find("[\227-\233]") or text:find("\194\160", 1, true) then
-        return DocText._countWordsSlow(text)
+    for i = 1, #SLOW_MARKS do
+        if text:find(SLOW_MARKS[i], 1, true) then return DocText._countWordsSlow(text) end
     end
-    local _, continuation = text:gsub("[\128-\191]", "")
-    local _, blanks = text:gsub("%s", "")
-    local chars = #text - continuation - blanks
-    local words = 0
-    for token in text:gmatch("%S+") do
-        if token:find("%w") then
-            words = words + 1
-        elseif token:find("[\128-\255]") then
-            local rest = token:gsub("%p", "")
-            for _, mark in ipairs(EXTRA_PUNCT_BYTES) do
-                if rest == "" then break end
-                rest = rest:gsub(mark, "")
+    -- Las palabras se cuentan y se sacan de una vez; queda lo raro, que se mira
+    -- token por token. El espacio de adelante es para que el primer token
+    -- tambien tenga un comienzo.
+    text = " " .. text
+    local rest, words = text:gsub(WORD, "")
+    if rest:find("[\128-\255]") then
+        for token in rest:gmatch(HIGH_TOKEN) do
+            token = token:gsub("%p", "")
+            for i = 1, #EXTRA_PUNCT_BYTES do
+                if token == "" then break end
+                token = token:gsub(EXTRA_PUNCT_BYTES[i], "")
             end
-            if rest ~= "" then words = words + 1 end
+            if token ~= "" then words = words + 1 end
         end
     end
-    return words, chars
+    -- Puntos de codigo que no son espacio: sin los espacios ni los bytes de
+    -- continuacion queda un byte por caracter.
+    local _, continuation = text:gsub("[\128-\191]", "")
+    local _, blanks = rest:gsub("%s", "")
+    return words, #text - continuation - blanks
 end
 
 -- Inicio y fin de lo que hay en pantalla, en documentos reflowables. Lee

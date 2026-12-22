@@ -195,6 +195,27 @@ local function cleanTitle(ui, title)
     return title
 end
 
+-- El titulo normalizado de una entrada del indice. Saber que ocurrencia es un
+-- capitulo pide el de todas las anteriores, y el indice es el mismo mientras el
+-- libro siga abierto: cada titulo se normaliza una vez, no en cada posicion que
+-- se encola. Se recuerda por lista (KOReader arma otra al re-renderizar) y por
+-- el texto crudo, asi un titulo cambiado nunca da el resultado del anterior.
+local title_norms = setmetatable({}, { __mode = "k" })
+local function normalizedTitle(ui, list, title)
+    if type(title) ~= "string" then return "" end
+    local norms = title_norms[list]
+    if not norms then
+        norms = {}
+        title_norms[list] = norms
+    end
+    local norm = norms[title]
+    if not norm then
+        norm = LocatorNorm.normalize(cleanTitle(ui, title) or "")
+        norms[title] = norm
+    end
+    return norm
+end
+
 local function posOf(document, xp)
     if type(xp) ~= "string" then return nil end
     local ok, y
@@ -238,7 +259,7 @@ function PositionLocator.chapterOf(ui, where, opts)
     if norm ~= "" then
         for i = 1, index do
             local other = list[i]
-            if type(other) == "table" and LocatorNorm.normalize(cleanTitle(ui, other.title) or "") == norm then
+            if type(other) == "table" and normalizedTitle(ui, list, other.title) == norm then
                 occurrence = occurrence + 1
             end
         end
@@ -319,7 +340,7 @@ function PositionLocator.localChapter(ui, locator, total_pages)
     if not list then return nil end
     local matches = {}
     for i, entry in ipairs(list) do
-        if type(entry) == "table" and LocatorNorm.normalize(cleanTitle(ui, entry.title) or "") == title then
+        if type(entry) == "table" and normalizedTitle(ui, list, entry.title) == title then
             matches[#matches + 1] = i
         end
     end
