@@ -1682,6 +1682,7 @@ end
 
 function HighlightsDeToto:_progressPayload(is_jump)
     if not self.book_hash then return nil end
+    if self._partial_render then self:_refreshPageCount() end
     local current_page = self.ui:getCurrentPage()
     local percentage = self.total_pages and self.total_pages > 0
         and math.floor((current_page / self.total_pages) * 1000000) / 10000
@@ -4508,17 +4509,28 @@ end
 function HighlightsDeToto:onDocumentRerendered()
     if self._closed or not self.book_hash then return end
     if self._sampleDeviceState then self:_sampleDeviceState("rerender") end
+    self._partial_render = nil
+    self:_refreshPageCount()
     if not self.reading_log then return end
     self._pending_cause = "rerender"
     self:_safecall("readingRerender", function()
         self._visible_pages = self:_readVisiblePages()
-        local document = self.ui and self.ui.document
-        if type(document) == "table" and type(document.getPageCount) == "function" then
-            local ok, count = pcall(document.getPageCount, document)
-            if ok and type(count) == "number" then self.total_pages = count end
-        end
         self:_recordReadingScreen(nil, { force = true, defer_resolve = true })
     end)
+end
+
+--- KOReader rearmo solo el capitulo a la vista (letra, margenes, columnas).
+-- Hasta que recargue el libro, cada capitulo nuevo cambia la cuenta: pagina y
+-- total se leen juntos, o el porcentaje sale imposible (549 de 307).
+function HighlightsDeToto:onDocumentPartiallyRerendered()
+    self._partial_render = true
+end
+
+function HighlightsDeToto:_refreshPageCount()
+    local document = self.ui and self.ui.document
+    if type(document) ~= "table" or type(document.getPageCount) ~= "function" then return end
+    local ok, count = pcall(document.getPageCount, document)
+    if ok and type(count) == "number" and count > 0 then self.total_pages = count end
 end
 
 --- Called when position changes (reflowable documents like EPUB/MOBI/AZW3).
@@ -4530,6 +4542,7 @@ end
 --- Internal: shared handler for page/position changes.
 function HighlightsDeToto:_handlePageChange(pageno)
     if not self.book_hash then return end
+    if self._partial_render then self:_refreshPageCount() end
 
     local now = os.time()
     local xpointer = self._getXPointer and self:_getXPointer()
@@ -5128,6 +5141,7 @@ end
 -- Used only for "is another device ahead?" decisions.
 -- @return number percentage in 0..100
 function HighlightsDeToto:_calcLocalPercentage()
+    if self._partial_render then self:_refreshPageCount() end
     local current_page = self.ui and self.ui.getCurrentPage and self.ui:getCurrentPage() or 0
     if self.total_pages and self.total_pages > 0 then
         return (current_page / self.total_pages) * 100

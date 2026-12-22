@@ -8,6 +8,12 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.22.3
+
+- Si cambiás la letra, los márgenes o las columnas y cerrás el libro enseguida, Borges ya no guarda un avance equivocado.
+
+- If you change the font, margins or columns and close the book right away, Borges no longer saves the wrong progress.
+
 ## 2026.12.22.2
 
 - Un señalador puesto en un lector ya no cierra KOReader en el otro. Si te pasaba con un libro, se arregla solo al abrirlo.
