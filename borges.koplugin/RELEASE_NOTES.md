@@ -8,6 +8,18 @@ release. Una versión sin sección se ofrece igual, sin novedades para mostrar.
 Escribí en criollo y en presente, una línea por cambio, pensando en alguien
 que está por tocar «Actualizar» en un lector de tinta electrónica.
 
+## 2026.12.22.2
+
+- Un señalador puesto en un lector ya no cierra KOReader en el otro. Si te pasaba con un libro, se arregla solo al abrirlo.
+- El aviso para seguir donde quedaste en el otro lector sale junto con la página cuando despertás el lector en el inicio y abrís uno de tus dos últimos libros.
+- Para eso, si tenés activado «Apagar el Wi-Fi al sincronizar», al despertar en el inicio el lector se conecta un momento, consulta y vuelve a apagar el Wi-Fi.
+- Borges ya no queda sin conexión hasta reiniciar KOReader cuando el Wi-Fi tarda en estar listo.
+
+- A bookmark added on one reader no longer closes KOReader on the other. If a book was affected, it fixes itself when you open it.
+- The prompt to continue where you left off on the other reader now appears together with the page when you wake the reader on the home screen and open one of your two most recent books.
+- To do that, if “Turn Wi-Fi off after syncing” is on, waking the reader on the home screen connects briefly, checks and turns Wi-Fi off again.
+- Borges no longer stays offline until you restart KOReader when Wi-Fi is slow to become ready.
+
 ## 2026.12.22.1
 
 - Borges trabaja menos al leer, guardar, dormir y cerrar un libro. Se usa igual que antes.

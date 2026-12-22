@@ -485,13 +485,16 @@ local function findExisting(annotations, sync_id, payload)
 end
 
 local function buildItem(payload, mode, validate_xpointer, revision)
+    -- Un señalador no lleva `drawer`: con uno, KOReader lo dibuja como subrayado,
+    -- le busca los extremos que no tiene y se cierra. (`x and nil or y` da `y`.)
+    local drawer
+    if payload.kind ~= "bookmark" then drawer = stringValue(payload.drawer) or "lighten" end
     local item = {
         toto_sync_id = payload.sync_id,
         toto_revision = revisionValue(revision),
         datetime = os.date("%Y-%m-%d %H:%M:%S",
             payload.time and math.floor(payload.time / 1000) or os.time()),
-        drawer = payload.kind == "bookmark" and nil
-            or stringValue(payload.drawer) or "lighten",
+        drawer = drawer,
         color = stringValue(payload.color),
         text = normalizedText(payload.text),
         chapter = stringValue(payload.chapter),

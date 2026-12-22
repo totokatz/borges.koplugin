@@ -160,6 +160,10 @@ local RECONNECT_SYNC_DEBOUNCE = 25
 -- por libro mientras haya red; al dormir o al cortarse el Wi-Fi, siempre.
 local HELD_CHECK_INTERVAL = 60
 local HELD_CHECK_MAX_BOOKS = 5
+-- Consulta adelantada: al despertar sin un libro abierto se pregunta por los
+-- ultimos leidos, y la respuesta vale este rato si se abre uno de ellos.
+local PREFETCH_BOOKS = 2
+local PREFETCH_TTL = 180
 -- Entradas por pedido de la foto historica (ver `_bridgeHistoryInBackground`).
 local BRIDGE_CHUNK_ENTRIES = 100
 -- Segundos entre la consulta al servidor y la subida de lo pendiente. No es
@@ -803,7 +807,7 @@ function HighlightsDeToto:_scheduleProgressSuggestion(event, source)
     local token, book, epoch = self.device_token, self.book_hash, self._background_epoch
     local reading_baseline = event.focus_preview and self._resume_reading_baseline or nil
     local reading_head = self._reading_head
-    UIManager:nextTick(function()
+    local function offer()
         if self.device_token ~= token or self.book_hash ~= book
             or self._background_epoch ~= epoch or self._reading_head ~= reading_head then
             self._offered_sync_events[event.event_id] = nil
@@ -845,7 +849,8 @@ function HighlightsDeToto:_scheduleProgressSuggestion(event, source)
                 )
             end
         end
-    end)
+    end
+    if event.before_paint then UIManager:schedule(UIManager:getTime(), offer) else UIManager:nextTick(offer) end
 end
 
 function HighlightsDeToto:_applyInboxForCurrentBook()
@@ -2040,6 +2045,11 @@ function HighlightsDeToto:_handleReadingHead(response, context)
         if not found.ask then
             self.queue:releaseProgress(self:_bookIdentifier(context.book_hash), context.book_key)
         end
+        if context.prefetch and context.book_key then
+            Shared.prefetched_heads = Shared.prefetched_heads or {}
+            Shared.prefetched_heads[context.book_key] = found.ask
+                and { event = response.focus_event, token = self.device_token, at = os.time() } or nil
+        end
         logger.info("Borges: last reading checked for a closed book; still held:", found.ask)
         return true
     end
@@ -2053,6 +2063,60 @@ function HighlightsDeToto:_handleReadingHead(response, context)
     logger.info("Borges: last reading checked; choice required:", head.ask)
     if not head.ask then self.queue:releaseProgress(self:_bookIdentifier(self.book_hash), self.book_key) end
     return true
+end
+
+--- Los ultimos libros leidos, con lo que hace falta para preguntar por ellos
+-- sin abrirlos. La clave sale del mismo hash, archivo y titulo que al abrir.
+function HighlightsDeToto:_recentBooks(max)
+    local DocSettings = require("docsettings")
+    local books = {}
+    for _index, item in ipairs(require("readhistory").hist or {}) do
+        if #books >= max then break end
+        if item.file and not item.dim and DocSettings:hasSidecarFile(item.file) then
+            local settings = DocSettings:open(item.file)
+            local hash = settings:readSetting("partial_md5_checksum")
+            local props = settings:readSetting("doc_props") or {}
+            if hash then
+                hash = tostring(hash):lower()
+                table.insert(books, { hash = hash, key = BookKey.fromParts(hash, item.file, props.title),
+                    hint = { title = props.title or "", file = item.file:match("([^/\\]+)$") or "" } })
+            end
+        end
+    end
+    return books
+end
+
+--- Preguntar por la ultima lectura ANTES de que se abra el libro: conectar y
+-- consultar tarda un par de segundos, casi lo mismo que elegir que leer. Con la
+-- respuesta guardada, el aviso sale apenas abre. Mira y no toca: si algo falla,
+-- la consulta de siempre corre igual al abrir.
+function HighlightsDeToto:_prefetchReadingHeads()
+    if self.book_hash or self._closed or not self.device_token or not self:isWebConfigured()
+        or self:_leavesSleepToOpenBook() then return false end
+    local books = self:_recentBooks(PREFETCH_BOOKS)
+    if #books == 0 then return false end
+    return self:_runBackgroundSync("prefetch", function()
+        for _index, book in ipairs(books) do
+            local ok = self.sync_v2:pull(true, self:_bookIdentifier(book.hash), true, {
+                book_hash = book.hash, book_key = book.key, hint = book.hint,
+                token = self.device_token, epoch = self._background_epoch, closed = true, prefetch = true })
+            if not ok then break end
+        end
+    end)
+end
+
+--- El aviso con la respuesta adelantada. La consulta de siempre corre despues:
+-- si ya hay un aviso a la vista lo respeta, y si no, dice lo ultimo.
+function HighlightsDeToto:_offerPrefetchedHead(reading_baseline)
+    local heads = Shared.prefetched_heads
+    local kept = heads and self.book_key and heads[self.book_key]
+    if not kept then return false end
+    heads[self.book_key] = nil
+    if kept.token ~= self.device_token or os.time() - kept.at > PREFETCH_TTL then return false end
+    if not self:_handleReadingHead({ reading_head_checked = true, focus_event = kept.event }) then return false end
+    self._resume_reading_baseline = reading_baseline
+    kept.event.focus_preview, kept.event.before_paint = true, true
+    return self:_applySyncV2Event(kept.event) == "defer"
 end
 
 function HighlightsDeToto:_finishReadingChoice(book_hash, remote, opts, action)
@@ -2850,8 +2914,9 @@ function HighlightsDeToto:_connectSilently(callback, valid)
         Shared.wifi_quiet_failed = true
         logger.info("Borges: background Wi-Fi connection did not complete; pending work stays queued")
         -- Conectar sin carteles no es fallar sin avisar: es el unico aviso de
-        -- este camino, y solo si la persona sigue leyendo el mismo libro.
-        if quiet.valid() then
+        -- este camino, y solo si la persona sigue leyendo el mismo libro. En el
+        -- inicio nadie espera nada de la red.
+        if self.book_hash and quiet.valid() then
             self:showInfo(_("Could not connect to Wi-Fi. You can keep reading and sync from the menu."), 6)
         end
     end
@@ -3147,15 +3212,32 @@ function HighlightsDeToto:_resolveHeldProgress(force, max_books, quick)
     return checked, failed
 end
 
+--- Versiones anteriores guardaban los señaladores de otro lector con forma de
+-- subrayado y sin extremos: KOReader se cerraba en cada apertura del libro. Se
+-- repara antes del primer pintado.
+function HighlightsDeToto:_repairBookmarkShapes()
+    local annotation_module = self.ui and self.ui.annotation
+    local fixed = 0
+    for _index, item in ipairs(annotation_module and annotation_module.annotations or {}) do
+        if item.drawer and not (item.pos0 and item.pos1) then
+            item.drawer = nil
+            fixed = fixed + 1
+        end
+    end
+    if fixed > 0 then logger.warn("Borges: repaired", fixed, "bookmarks saved as highlights") end
+    return fixed
+end
+
 --- Called when a book is opened and ready to read.
 function HighlightsDeToto:onReaderReady()
     -- Tiradores de subrayado: una opción de lectura, no de cuenta. Anda sin
     -- Borges configurado, por eso va antes del corte de abajo. Protegido: un
     -- fallo acá no puede frenar la apertura del libro.
     if self._installHighlightHandles then pcall(self._installHighlightHandles, self) end
+    if self._repairBookmarkShapes then pcall(self._repairBookmarkShapes, self) end
     if not self:isWebConfigured() then return end
 
-    UIManager:nextTick(function()
+    local function start()
         local ok, err = pcall(function()
             -- Read book identity
             self.book_hash = self.ui.doc_settings:readSetting("partial_md5_checksum")
@@ -3220,6 +3302,7 @@ function HighlightsDeToto:onReaderReady()
             -- Start reading session
             self._reading_wifi_cancelled = false
             self.session:start(self.book_hash, self.device_id, self.ui:getCurrentPage())
+            self:_safecall("prefetchedHead", function() self:_offerPrefetchedHead(reading_baseline) end)
             if not NetworkMgr:isConnected() then
                 self:_safecall("sanitizeAnnotations", function() self:_sanitizeLocalAnnotations() end)
                 self:_runBackgroundSync("inbox", function() self:_applyInboxForCurrentBook() end)
@@ -3239,7 +3322,15 @@ function HighlightsDeToto:onReaderReady()
         if not ok then
             logger.warn("Borges: onReaderReady error:", err)
         end
-    end)
+    end
+    -- KOReader corre las tareas vencidas y recien despues pinta. Con una respuesta
+    -- adelantada se entra con la hora de esta misma vuelta: el aviso sale junto con
+    -- la pagina, en un solo refresco. `nextTick` ya cae despues de pintar.
+    if next(Shared.prefetched_heads or {}) then
+        UIManager:schedule(UIManager:getTime(), start)
+    else
+        UIManager:nextTick(start)
+    end
 end
 
 --- Called when the book is being closed.
@@ -4534,6 +4625,8 @@ end
 -- Kobo disables WiFi before broadcasting Suspend, so this must not try to
 -- reconnect. The online last-chance flush happens in onNetworkDisconnecting.
 function HighlightsDeToto:onSuspend()
+    -- Dormido, el otro lector puede avanzar: la respuesta adelantada no se guarda.
+    Shared.prefetched_heads = nil
     -- F2 · el motivo del sueno se decide antes de cerrar el tramo.
     if self._sampleDeviceState then self:_sampleDeviceState("sleep") end
     local sleep_fields = self._attention and self:_attentionSleepFields() or nil
@@ -4633,7 +4726,16 @@ function HighlightsDeToto:onResume()
             end)
         end
 
-        if not self.book_hash then return end
+        if not self.book_hash then
+            -- En el inicio, sin cartel: con la red ya lista, o si el plugin la
+            -- prende solo. Si no, pregunta cuando avise que conecto.
+            if NetworkMgr:isConnected() then
+                self:_prefetchReadingHeads()
+            elseif self:_wifiOnlyToSyncActive() and not self:_leavesSleepToOpenBook() then
+                self:_ensureReadingConnection(function() self:_prefetchReadingHeads() end)
+            end
+            return
+        end
 
         self._resume_pull_done = false
         local book, token, epoch = self.book_hash, self.device_token, self._background_epoch
@@ -4725,6 +4827,9 @@ function HighlightsDeToto:onNetworkConnected()
     if self.diagnostics and #self.diagnostics.state.pending > 0 then self:_scheduleDiagnostics(5) end
     if not self:isWebConfigured() then return end
     self:_scheduleHighlightPush()
+    if not self.book_hash and not (quiet and quiet.owner == self) then
+        self:_safecall("prefetchOnConnect", function() self:_prefetchReadingHeads() end)
+    end
     self:_safecall("networkConnectedSync", function()
         if quiet and quiet.owner == self and quiet.valid() then
             quiet.callback()

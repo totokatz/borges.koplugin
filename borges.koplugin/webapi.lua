@@ -11,6 +11,17 @@ local SleepBudget = require("sleepbudget")
 
 local WebApi = {}
 
+-- La glibc de los Kobo lee la configuracion de DNS una sola vez por programa.
+-- Si algo resolvio un nombre antes de que hubiera red, KOReader quedaba hasta
+-- reiniciarse con cada pedido esperando 20 s y fallando («host or service not
+-- provided, or not known») con el Wi-Fi andando. Releerla cuesta microsegundos;
+-- donde no existe (Android) no hace falta.
+local ffi_ok, ffi = pcall(require, "ffi")
+if ffi_ok then ffi_ok = pcall(ffi.cdef, "int __res_init(void);") end
+local function freshResolver()
+    if ffi_ok then pcall(function() ffi.C.__res_init() end) end
+end
+
 local QUICK_BLOCK_TIMEOUT = 5
 local QUICK_TOTAL_TIMEOUT = 10
 
@@ -137,6 +148,7 @@ function WebApi:_requestJSONSync(method, url, auth, payload, quick, extra_header
     end
 
     local block_timeout, total_timeout = timeoutValues(quick)
+    freshResolver()
     local ok, code, response_headers, status = pcall(function()
         socketutil:set_timeout(block_timeout, total_timeout)
         local request = {

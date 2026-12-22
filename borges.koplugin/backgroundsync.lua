@@ -4,6 +4,9 @@ local Background = {}
 Background.__index = Background
 local running = setmetatable({}, { __mode = "k" })
 local MAX_REPLY_BYTES = 2 * 1024 * 1024
+-- Casi toda respuesta llega antes de los dos segundos, y hay alguien esperando
+-- el aviso: ese rato se mira seguido. Despues, tranquilo.
+local FAST_POLL, FAST_POLLS, SLOW_POLL = 0.025, 80, 0.1
 
 local function failure(code)
     return { code = code, message = code, retryable = true }
@@ -137,7 +140,9 @@ function Background:_startRequest(work, timeout)
     self.pid = pid
     local chunks, size, deadline, transport_error = {}, 0, self.now() + (timeout or self.timeout)
     local poll
+    local polls = 0
     poll = function()
+        polls = polls + 1
         if self.valid and not self.valid() then self:cancel() end
         local ok, part = pcall(self._readAvailable, self, fd)
         if ok and part and #part > 0 then
@@ -151,7 +156,8 @@ function Background:_startRequest(work, timeout)
         if not self.util.isSubProcessDone(pid) then
             -- Un pipe lleno puede bloquear al escritor. Si fluyen bytes,
             -- darle lugar enseguida sin acelerar el sondeo de red en espera.
-            self.ui:scheduleIn(ok and part and #part > 0 and 0.01 or 0.1, poll)
+            self.ui:scheduleIn(ok and part and #part > 0 and 0.01
+                or polls < FAST_POLLS and FAST_POLL or SLOW_POLL, poll)
             return
         end
         -- With the writer gone this read is non-blocking and closes the fd.
@@ -171,7 +177,7 @@ function Background:_startRequest(work, timeout)
         end
         self:_resume(reply.result, reply.error, reply.meta)
     end
-    self.ui:scheduleIn(0.1, poll)
+    self.ui:scheduleIn(SLOW_POLL, poll)
 end
 
 return Background
